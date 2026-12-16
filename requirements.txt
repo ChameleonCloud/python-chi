@@ -10,7 +10,7 @@ python-manilaclient
 python-neutronclient
 python-novaclient
 python-swiftclient
-chameleon-zunclient>=2025.1.2
+chameleon-zunclient>2026.1.0
 ipython
 ipydatagrid
 ipywidgets
