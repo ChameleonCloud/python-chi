@@ -14,12 +14,13 @@
 
 import logging
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple, Union
 from warnings import warn
 
 from IPython.display import HTML, display
 from packaging.version import Version
 from zunclient.exceptions import NotFound
+from zunclient.v1.containers import CommandResult
 
 from chi import context, util
 from chi import network as chi_network
@@ -315,15 +316,62 @@ class Container:
         html_table = html_table.format(rows=rows)
         display(HTML(html_table))
 
-    def execute(self, command: str) -> Tuple[str, str]:
-        """
-        Executes a command inside the container and returns the output and exit code.
+    def run(
+        self,
+        command: Union[str, Sequence[str]],
+        *,
+        stdin: Optional[BinaryIO] = None,
+        stdout: Optional[BinaryIO] = None,
+        stderr: Optional[BinaryIO] = None,
+        check: bool = False,
+    ) -> CommandResult:
+        """Run a command in the container and wait for it to finish.
+
+        By default, capture stdout and stderr separately as bytes. For
+        large results, pass an open binary file for each stream you want
+        to write directly to disk. The client leaves your files open.
 
         Args:
-            command (str): The command to be executed inside the container.
+            command: Argument list or command line. Use an explicit shell
+                for pipelines, for example ``["sh", "-c", "ls | wc -l"]``.
+            stdin: Buffered binary file to read with ``read1(n)`` until EOF.
+            stdout: Binary file for standard output.
+            stderr: Binary file for standard error.
+            check: Require a zero exit code.
 
         Returns:
-            Tuple[str, str]: A tuple containing the output of the command and the exit code.
+            A result with an integer ``returncode``. Each of ``stdout`` and
+            ``stderr`` contains the captured bytes or ``None`` if redirected.
+
+        Raises:
+            zunclient.exceptions.CommandFailed: With ``check=True``, the command
+                exited with a nonzero code. The exception includes the exit
+                code and any captured output.
+            zunclient.exceptions.SessionError: The session ended without
+                an exit code.
+        """
+        return zun().containers.execute_run(
+            self.id, command, stdin=stdin, stdout=stdout, stderr=stderr, check=check
+        )
+
+    def execute(self, command: str) -> Tuple[str, str]:
+        """Run a command and return its output and exit code as text.
+
+        Use this when the output fits in memory. The client decodes the
+        output as UTF-8, replacing invalid bytes. To keep stdout and stderr
+        as separate byte strings, use :meth:`run`.
+
+        Args:
+            command: Command line to run. Invoke a shell explicitly for pipes
+                or redirection, as in ``"sh -c 'ls | wc -l'"``.
+
+        Returns:
+            Two strings, ``(output, exit_code)``. The output contains stdout
+            followed by stderr. Test ``exit_code == "0"`` for success.
+
+        Raises:
+            zunclient.exceptions.SessionError: The session ended without
+                an exit code.
         """
         result = execute(self.id, command)
         return result.get("output", ""), str(result.get("exit_code", ""))
@@ -556,17 +604,23 @@ def get_logs(container_ref: "str", stdout=True, stderr=True):
 
 
 def execute(container_ref: "str", command: "str") -> "dict":
-    """
-    .. deprecated:: 1.0
+    """Run a command and return its output and integer exit code.
 
-    Execute a one-off process inside a running container.
+    .. deprecated:: 1.0
+        Use :meth:`Container.execute` for a pair of strings.
 
     Args:
-        container_ref (str): The name or ID of the container.
-        command (str): The command to run.
+        container_ref: Container name or ID.
+        command: Command line to run.
 
     Returns:
-        A summary of the output of the command, with "output" and "exit_code".
+        A dictionary with stdout followed by stderr in ``output`` and
+        the integer exit code in ``exit_code``. Test ``exit_code == 0``
+        for success.
+
+    Raises:
+        zunclient.exceptions.SessionError: The session ended without
+            an exit code.
     """
     result = zun().containers.execute_run(container_ref, command)
     output = (result.stdout + result.stderr).decode(errors="replace")

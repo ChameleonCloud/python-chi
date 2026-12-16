@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from datetime import datetime
+from io import BytesIO
 
 import pytest
-from zunclient.exceptions import Conflict
+from zunclient.exceptions import Conflict, SessionError
 
 from chi.container import Container, download, execute, upload
 
@@ -22,6 +23,58 @@ from chi.container import Container, download, execute, upload
 @pytest.fixture()
 def now():
     return datetime(2021, 1, 1, 0, 0, 0, 0)
+
+
+@pytest.fixture()
+def device():
+    container = Container(name="my-container", image_ref="image")
+    container.id = "container_id"
+    return container
+
+
+def test_run_returns_the_zun_result_by_default(mocker, device):
+    manager = mocker.patch("chi.container.zun")().containers
+
+    result = device.run("pwd")
+
+    assert result is manager.execute_run.return_value
+    manager.execute_run.assert_called_once_with(
+        device.id, "pwd", stdin=None, stdout=None, stderr=None, check=False
+    )
+
+
+def test_run_forwards_files_and_check(mocker, device):
+    manager = mocker.patch("chi.container.zun")().containers
+    source = BytesIO(b"sample")
+    out = BytesIO()
+    err = BytesIO()
+
+    device.run(["cat"], stdin=source, stdout=out, stderr=err, check=True)
+
+    manager.execute_run.assert_called_once_with(
+        device.id, ["cat"], stdin=source, stdout=out, stderr=err, check=True
+    )
+
+
+def test_container_execute_returns_text(mocker, device):
+    manager = mocker.patch("chi.container.zun")().containers
+    result = manager.execute_run.return_value
+    result.stdout = b"data\xff\n"
+    result.stderr = b"cat: missing: No such file\n"
+    result.returncode = 1
+
+    output, status = device.execute("cat data missing")
+
+    assert output == "data\ufffd\ncat: missing: No such file\n"
+    assert status == "1"
+
+
+def test_container_execute_requires_an_exit_code(mocker, device):
+    manager = mocker.patch("chi.container.zun")().containers
+    manager.execute_run.side_effect = SessionError(reason="connection lost")
+
+    with pytest.raises(SessionError):
+        device.execute("ls -l")
 
 
 def test_container_upload_method(mocker):
