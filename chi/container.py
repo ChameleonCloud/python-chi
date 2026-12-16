@@ -12,10 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import io
 import logging
-import os
-import tarfile
 import time
 from typing import Dict, List, Optional, Tuple
 from warnings import warn
@@ -332,15 +329,26 @@ class Container:
         return result.get("output", ""), str(result.get("exit_code", ""))
 
     def upload(self, source: str, remote_dest: str) -> None:
-        """
-        Uploads a file from the local machine to the remote destination in the container.
+        """Copy a local file or directory into the container.
+
+        For example, ``device.upload("./data", "/tmp")`` creates ``/tmp/data``.
+        The container needs ``tar`` to unpack the files. In Jupyter, the
+        source path is on the machine running the Python kernel. The copy
+        can overwrite files, and a failed upload can leave partial files.
 
         Args:
-            source (str): The path of the file on the local machine.
-            remote_dest (str): The destination path in the container where the file will be uploaded.
+            source: Local path to the file or directory.
+            remote_dest: Existing directory in the container.
 
         Returns:
-            None
+            ``None`` on success.
+
+        Raises:
+            OSError: The client could not read the source.
+            zunclient.exceptions.CommandFailed: The ``tar`` command in the
+                container reported a nonzero exit code.
+            zunclient.exceptions.SessionError: The session ended without
+                an exit code.
         """
         upload(self.id, source, remote_dest)
 
@@ -565,27 +573,21 @@ def execute(container_ref: "str", command: "str") -> "dict":
     return {"output": output, "exit_code": result.returncode}
 
 
-def upload(container_ref: "str", source: "str", dest: "str") -> "dict":
-    """
+def upload(container_ref: "str", source: "str", dest: "str") -> None:
+    """Copy a local file or directory into the container.
+
     .. deprecated:: 1.0
-
-    Upload a file or directory to a running container.
-
-    This method requires your running container to include
-    the GNU tar utility.
+        Use :meth:`Container.upload`.
 
     Args:
-        container_ref (str): The name or ID of the container.
-        source (str): The (local) path to the file or directory to upload.
-        dest (str): The (container) path to upload the file or directory to.
+        container_ref: Container name or ID.
+        source: Path to the local file or directory.
+        dest: Existing directory in the container.
+
+    Returns:
+        ``None`` on success. Earlier releases returned the archive response.
     """
-    fd = io.BytesIO()
-    with tarfile.open(fileobj=fd, mode="w") as tar:
-        tar.add(source, arcname=os.path.basename(source))
-    fd.seek(0)
-    data = fd.read()
-    fd.close()
-    return zun().containers.put_archive(container_ref, dest, data)
+    zun().containers.copy_to(container_ref, source, dest)
 
 
 def download(container_ref: "str", source: "str", dest: "str"):
