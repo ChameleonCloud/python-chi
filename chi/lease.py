@@ -640,7 +640,7 @@ class Lease:
         res = pb.wait(_callback, 60, timeout)
         if not res:
             raise ServiceError(
-                f"Lease did not reach '{status}' status within 120 seconds, check its start time."
+                f"Lease did not reach '{status}' status within {timeout} seconds, check its start time."
             )
 
     def _blazar(self):
