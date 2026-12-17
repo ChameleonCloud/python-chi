@@ -665,6 +665,24 @@ class Lease:
         self.id = None
         self.status = "DELETED"
 
+    def extend(self, duration: timedelta):
+        """
+        Extends the lease's end date. Each site limits how long a lease can be,
+        and how soon before it ends it can be extended.
+
+        Args:
+            duration (timedelta): How much longer the lease should last, or a
+                negative duration to shorten it.
+
+        Raises:
+            ResourceError: If the lease hasn't been submitted.
+            BlazarClientException: If the site doesn't allow the extension.
+        """
+        self._require_id()
+        seconds = int(duration.total_seconds())
+        change = {"prolong_for" if seconds >= 0 else "reduce_by": f"{abs(seconds)}s"}
+        self._populate_from_json(self._blazar().lease.update(self.id, **change))
+
     def show(self, type=["text", "widget"], wait_for_active=False):
         if wait_for_active:
             self.wait(status="active")
@@ -820,7 +838,7 @@ def _undo(leases: List[Lease], undo: Callable[[Lease], None], action: str):
 class MultiSiteLease:
     """
     Leases at several sites with the same name, start and end, which are
-    created and deleted together.
+    created, extended and deleted together.
 
     Add a lease for each site while using that site, then add that site's
     reservations to it as to any :class:`Lease`:
@@ -1012,6 +1030,27 @@ class MultiSiteLease:
 
     def _ipython_display_(self):
         self._show_widget()
+
+    def extend(self, duration: timedelta):
+        """
+        Extends the lease at every site. If a site won't extend its lease,
+        shortens the leases already extended again, so that they all still end
+        at the same time.
+
+        Args:
+            duration (timedelta): How much longer the leases should last.
+
+        Raises:
+            BlazarClientException: If a site doesn't allow the extension.
+        """
+        extended = []
+        try:
+            for lease in self.leases:
+                lease.extend(duration)
+                extended.append(lease)
+        except Exception:
+            _undo(extended, lambda lease: lease.extend(-duration), "shorten")
+            raise
 
     def delete(self):
         """
@@ -1516,6 +1555,43 @@ def _leases_dataframe(leases: List[Lease]) -> pandas.DataFrame:
     return pandas.DataFrame(rows)
 
 
+def extend_leases(
+    duration: timedelta,
+    ending_within: timedelta = timedelta(days=1),
+    all_sites: bool = False,
+) -> List[Lease]:
+    """
+    Extends each of the user's active leases that ends soon. Leases that their
+    site won't extend are skipped with a message.
+
+    Args:
+        duration (timedelta): How much longer each lease should last.
+        ending_within (timedelta, optional): Extends the leases ending within
+            this long from now. Defaults to one day.
+        all_sites (bool, optional): Whether to extend leases at every site
+            rather than only the current site. Defaults to False.
+
+    Returns:
+        List[Lease]: The leases that were extended.
+    """
+    ends_before = utcnow().replace(tzinfo=None) + ending_within
+    extended = []
+    for lease in list_leases(all_sites=all_sites):
+        if (
+            lease.end_date > ends_before
+            or lease._status != "ACTIVE"
+            or not lease._is_mine()
+        ):
+            continue
+        try:
+            lease.extend(duration)
+        except BlazarClientException as e:
+            print(f"Skipped {lease.name} at {lease.site}: {e}")
+            continue
+        extended.append(lease)
+    return extended
+
+
 def _status_color(cell):
     return (
         "#a2d9fe"
@@ -1697,7 +1773,7 @@ def get_lease_id(lease_name, site: Optional[str] = None) -> str:
 
 def get_multi_site_lease(name: str) -> MultiSiteLease:
     """
-    Gets the leases with a name at every site, for example to show or delete
+    Gets the leases with a name at every site, for example to extend or delete
     a :class:`MultiSiteLease` made earlier.
 
     Args:

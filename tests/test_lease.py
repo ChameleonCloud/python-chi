@@ -7,6 +7,7 @@ from chi.exception import ResourceError
 from chi.lease import (
     Lease,
     MultiSiteLease,
+    extend_leases,
     get_lease,
     get_multi_site_lease,
     leases_dataframe,
@@ -263,14 +264,24 @@ def test_list_leases_at_every_site(mocker, capsys):
 def test_lease_actions_go_to_its_site(mocker):
     clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
     uc = clients["CHI@UC"].lease
+    uc.update.return_value = _lease_json(end_date="2021-01-03T00:00:00.000000")
     get = mocker.patch("chi.context.get", return_value="CHI@UC")
     lease = Lease(lease_json=_lease_json())
     get.return_value = "CHI@TACC"
 
+    lease.extend(timedelta(days=1))
+    assert lease.end_date == datetime(2021, 1, 3)
     lease.delete()
 
+    uc.update.assert_called_once_with("lease-id", prolong_for="86400s")
     uc.delete.assert_called_once_with("lease-id")
     assert not clients["CHI@TACC"].mock_calls
+
+
+def test_extend_unsubmitted_lease():
+    lease = Lease("myLease", duration=timedelta(hours=1))
+    with pytest.raises(ResourceError):
+        lease.extend(timedelta(days=1))
 
 
 def test_submit_goes_to_site_in_use(mocker):
@@ -352,6 +363,38 @@ def test_leases_dataframe(mocker, monkeypatch):
         ["CHI@Edge", "PENDING", "them", "CHI-123", datetime(2021, 1, 2)]
         + [0, 1, 0, "theirs", False],
     ]
+
+
+def test_extend_leases_ending_soon(mocker, capsys):
+    mocker.patch("chi.lease.utcnow", return_value=datetime(2021, 1, 1, 12))
+    mocker.patch("chi.context.session").return_value.get_user_id.return_value = "me"
+    later = "2021-01-05T00:00:00.000000"
+    lease_jsons = {
+        lease["id"]: lease
+        for lease in [
+            _lease_json(id="ending", user_id="me", status="ACTIVE"),
+            _lease_json(id="refused", user_id="me", status="ACTIVE"),
+            _lease_json(id="later", user_id="me", status="ACTIVE", end_date=later),
+            _lease_json(id="pending", user_id="me", status="PENDING"),
+            _lease_json(id="labmates", user_id="them", status="ACTIVE"),
+        ]
+    }
+
+    def update(lease_id, prolong_for):
+        if lease_id == "refused":
+            raise BlazarClientException("Lease is already as long as allowed")
+        return {**lease_jsons[lease_id], "end_date": "2021-01-03T00:00:00.000000"}
+
+    blazar = mocker.patch("chi.lease.blazar").return_value
+    blazar.lease.list.return_value = list(lease_jsons.values())
+    blazar.lease.update.side_effect = update
+
+    extended = extend_leases(timedelta(days=1))
+
+    assert [(lease.id, lease.end_date) for lease in extended] == [
+        ("ending", datetime(2021, 1, 3))
+    ]
+    assert "Lease is already as long as allowed" in capsys.readouterr().out
 
 
 def _multi_site_lease(mocker, sites):
@@ -511,6 +554,28 @@ def test_get_multi_site_lease(mocker):
 
     assert [lease.site for lease in leases.leases] == ["CHI@UC", "CHI@TACC"]
     assert leases.end_date == datetime(2021, 1, 2)
+
+
+def test_multi_site_lease_shortens_leases_when_a_site_refuses(mocker):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC", "CHI@NU")
+    mocker.patch("chi.context.list_sites", return_value=dict.fromkeys(clients))
+    for client in clients.values():
+        client.lease.list.return_value = [_lease_json(status="ACTIVE")]
+    clients["CHI@NU"].lease.list.return_value = [_lease_json(name="other")]
+    clients["CHI@UC"].lease.update.return_value = _lease_json()
+    clients["CHI@TACC"].lease.update.side_effect = BlazarClientException(
+        "Lease is already as long as allowed"
+    )
+
+    leases = get_multi_site_lease("myLease")
+    assert [lease.site for lease in leases.leases] == ["CHI@UC", "CHI@TACC"]
+    with pytest.raises(BlazarClientException):
+        leases.extend(timedelta(days=1))
+
+    assert clients["CHI@UC"].lease.update.call_args_list == [
+        mocker.call("lease-id", prolong_for="86400s"),
+        mocker.call("lease-id", reduce_by="86400s"),
+    ]
 
 
 def test_multi_site_lease_deletes_at_every_site(mocker):
