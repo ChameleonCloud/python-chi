@@ -6,7 +6,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, Callable, List, Optional, Union
 
 import pandas
 from blazarclient.exception import BlazarClientException
@@ -809,6 +809,228 @@ class Lease:
         return flavors
 
 
+def _undo(leases: List[Lease], undo: Callable[[Lease], None], action: str):
+    for lease in leases:
+        try:
+            undo(lease)
+        except Exception as e:
+            print(f"Could not {action} the lease at {lease.site}: {e}")
+
+
+class MultiSiteLease:
+    """
+    Leases at several sites with the same name, start and end, which are
+    created and deleted together.
+
+    Add a lease for each site while using that site, then add that site's
+    reservations to it as to any :class:`Lease`:
+
+    .. code-block:: python
+
+       leases = MultiSiteLease("my-experiment", duration=timedelta(days=1))
+       chi.use_site("CHI@UC")
+       leases.add_lease().add_node_reservation(amount=2, node_type="compute_skylake")
+       chi.use_site("CHI@TACC")
+       leases.add_lease().add_node_reservation(amount=1, node_type="gpu_a100_pcie")
+       leases.submit()
+
+    Call :meth:`show` to see the lease at each site.
+
+    Args:
+        name (str): The name of the lease at every site.
+        start_date (datetime, optional): When the leases start. Defaults to now.
+        end_date (datetime, optional): When the leases end.
+        duration (timedelta, optional): How long the leases last, instead of
+            an end_date.
+
+    Attributes:
+        leases (List[Lease]): The lease at each site.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        start_date: Optional[datetime] = None,
+        end_date: Optional[datetime] = None,
+        duration: Optional[timedelta] = None,
+    ):
+        if bool(end_date) == bool(duration):
+            raise CHIValueError("Specify either end_date or duration")
+        self.name = name
+        self.start_date = start_date
+        self.end_date = end_date or (start_date or utcnow()) + duration
+        self.leases: List[Lease] = []
+
+    def add_lease(self) -> Lease:
+        """
+        Adds a lease at the current site, to add that site's reservations to.
+
+        Returns:
+            Lease: The site's lease, not yet submitted.
+        """
+        lease = Lease(self.name, start_date=self.start_date, end_date=self.end_date)
+        lease.site = context.get("region_name")
+        self.leases.append(lease)
+        return lease
+
+    def submit(
+        self,
+        wait_for_active: bool = True,
+        wait_timeout: int = 300,
+        show: Optional[str] = None,
+        idempotent: bool = False,
+        retry_on_error: bool = False,
+    ):
+        """
+        Creates the lease at every site. If a site can't create its lease, or
+        its lease doesn't start, deletes the leases created at the other sites.
+
+        Args:
+            wait_for_active (bool, optional): Whether to wait for every lease to
+                become active. Defaults to True.
+            wait_timeout (int, optional): The maximum time to wait for each
+                lease to become active, in seconds. Defaults to 300.
+            show (Optional[str], optional): The types of lease information to
+                display. Defaults to None, options are "widget", "text".
+            idempotent (bool, optional): Whether to keep the existing lease with
+                this name at each site that has one, rather than creating
+                another. Defaults to False.
+            retry_on_error (bool, optional): Whether to retry creating a site's
+                lease if creation fails. Defaults to False.
+
+        Raises:
+            ResourceError: If a site's lease couldn't be created or failed.
+            ServiceError: If a lease didn't become active in time.
+        """
+        submitted = []
+        try:
+            for lease in self.leases:
+                if idempotent and lease._use_existing():
+                    continue
+                lease.submit(wait_for_active=False, retry_on_error=retry_on_error)
+                submitted.append(lease)
+            if wait_for_active:
+                self.wait(timeout=wait_timeout)
+                inactive = [lease for lease in self.leases if lease._status != "ACTIVE"]
+                if inactive:
+                    raise ResourceError(
+                        "Not every lease became active: "
+                        + ", ".join(
+                            f"{lease.site} is {lease._status}" for lease in inactive
+                        )
+                    )
+        except Exception:
+            _undo(submitted, Lease.delete, "delete")
+            raise
+        if show:
+            self.show(type=show)
+
+    def wait(self, status: str = "active", show: str = "widget", timeout: int = 500):
+        """
+        Waits for the lease at every site to reach a status, or for any of them
+        to fail.
+
+        Args:
+            status (str, optional): The status to wait for. Defaults to "active".
+            show (str, optional): "widget" shows a progress bar in a notebook,
+                with each site's status below it. Defaults to "widget".
+            timeout (int, optional): The maximum time to wait, in seconds.
+                Defaults to 500.
+
+        Raises:
+            ResourceError: If a lease hasn't been submitted.
+            ServiceError: If the leases didn't all reach the status in time.
+        """
+        print("Waiting for leases to start...")
+        pb = util.TimerProgressBar()
+        if show == "widget" and _is_ipynb():
+            pb.display()
+
+        def _callback():
+            self.refresh()
+            statuses = ", ".join(
+                f"{lease.site}: {lease._status.lower()}" for lease in self.leases
+            )
+            pb.update_status(statuses)
+            if all(lease._status == status.upper() for lease in self.leases) or any(
+                lease._status == "ERROR" for lease in self.leases
+            ):
+                print(f"Leases {self.name} have reached status {statuses}")
+                return True
+            return False
+
+        if not pb.wait(_callback, 60, timeout):
+            raise ServiceError(
+                f"Leases did not reach '{status}' status within {timeout} seconds, "
+                "check their start time."
+            )
+
+    def refresh(self):
+        """
+        Gets the latest state of the lease at every site.
+
+        Raises:
+            ResourceError: If a lease hasn't been submitted.
+        """
+        for lease in self.leases:
+            lease.refresh()
+
+    def show(self, type=["text", "widget"], wait_for_active=False):
+        """
+        Displays the lease at each site, with its latest status.
+
+        Args:
+            type (optional): "widget" for a table with a row per site, "text"
+                for each lease's details, or a list of both. Defaults to both.
+            wait_for_active (bool, optional): Whether to wait for every lease to
+                become active first. Defaults to False.
+        """
+        if wait_for_active:
+            self.wait(status="active")
+
+        if "widget" in type and _is_ipynb():
+            self._show_widget()
+        if "text" in type:
+            self._show_text()
+
+    def _show_widget(self):
+        submitted = [lease for lease in self.leases if lease.id]
+        if not submitted:
+            print(f"No {self.name} leases exist")
+            return
+        for lease in submitted:
+            lease.refresh()
+        grid = _leases_grid(
+            _leases_dataframe(submitted), height=f"{60 + 25 * len(submitted)}px"
+        )
+        display(grid)
+
+    def _show_text(self):
+        for lease in self.leases:
+            print(f"\n{lease.site}")
+            lease._show_text()
+
+    def _ipython_display_(self):
+        self._show_widget()
+
+    def delete(self):
+        """
+        Deletes the lease at every site.
+
+        Raises:
+            ResourceError: If any site's lease couldn't be deleted, after trying
+                every site.
+        """
+        failures = []
+        for lease in self.leases:
+            try:
+                lease.delete()
+            except Exception as e:
+                failures.append(f"{lease.site}: {e}")
+        if failures:
+            raise ResourceError(f"Could not delete every lease. {'; '.join(failures)}")
+
+
 def _format_resource_properties(user_constraints, extra_constraints):
     if user_constraints:
         if user_constraints[0] == "and":
@@ -1471,6 +1693,34 @@ def get_lease_id(lease_name, site: Optional[str] = None) -> str:
     elif len(matching) > 1:
         raise ResourceError(f"Multiple leases found for name {lease_name}")
     return matching[0]["id"]
+
+
+def get_multi_site_lease(name: str) -> MultiSiteLease:
+    """
+    Gets the leases with a name at every site, for example to show or delete
+    a :class:`MultiSiteLease` made earlier.
+
+    Args:
+        name (str): The name of the leases.
+
+    Returns:
+        MultiSiteLease: The leases with this name that haven't ended.
+
+    Raises:
+        CHIValueError: If no site has a lease with this name.
+    """
+    leases = [
+        lease
+        for lease in list_leases(all_sites=True)
+        if lease.name == name and lease._status != "TERMINATED"
+    ]
+    if not leases:
+        raise CHIValueError(f"No leases found for name {name}")
+    multi_site_lease = MultiSiteLease(
+        name, start_date=leases[0].start_date, end_date=leases[0].end_date
+    )
+    multi_site_lease.leases = leases
+    return multi_site_lease
 
 
 def create_lease(

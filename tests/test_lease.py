@@ -1,8 +1,17 @@
 from datetime import datetime, timedelta
 
 import pytest
+from blazarclient.exception import BlazarClientException
 
-from chi.lease import Lease, get_lease, leases_dataframe, list_leases
+from chi.exception import ResourceError
+from chi.lease import (
+    Lease,
+    MultiSiteLease,
+    get_lease,
+    get_multi_site_lease,
+    leases_dataframe,
+    list_leases,
+)
 
 
 @pytest.fixture()
@@ -343,3 +352,177 @@ def test_leases_dataframe(mocker, monkeypatch):
         ["CHI@Edge", "PENDING", "them", "CHI-123", datetime(2021, 1, 2)]
         + [0, 1, 0, "theirs", False],
     ]
+
+
+def _multi_site_lease(mocker, sites):
+    get = mocker.patch("chi.context.get")
+    leases = MultiSiteLease("myLease", end_date=datetime(2021, 1, 2))
+    for site in sites:
+        get.return_value = site
+        leases.add_lease().add_node_reservation(amount=1, node_type="compute_skylake")
+    return leases
+
+
+def test_multi_site_lease_submits_at_every_site(mocker):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    for site, client in clients.items():
+        client.lease.create.return_value = _lease_json(id=f"{site} lease")
+    leases = _multi_site_lease(mocker, clients)
+
+    leases.submit(wait_for_active=False)
+
+    assert [(lease.site, lease.id) for lease in leases.leases] == [
+        ("CHI@UC", "CHI@UC lease"),
+        ("CHI@TACC", "CHI@TACC lease"),
+    ]
+    for client in clients.values():
+        assert client.lease.create.call_args.kwargs["start"] == "now"
+        assert client.lease.create.call_args.kwargs["end"] == "2021-01-02 00:00"
+
+
+def test_multi_site_lease_deletes_leases_when_a_site_fails(mocker):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    clients["CHI@UC"].lease.create.return_value = _lease_json()
+    clients["CHI@TACC"].lease.create.side_effect = BlazarClientException(
+        "Not enough hosts available"
+    )
+    leases = _multi_site_lease(mocker, clients)
+
+    with pytest.raises(ResourceError):
+        leases.submit(wait_for_active=False)
+
+    clients["CHI@UC"].lease.delete.assert_called_once_with("lease-id")
+
+
+def test_multi_site_lease_idempotent_keeps_existing_leases(mocker):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    clients["CHI@UC"].lease.get.return_value = _lease_json(
+        id="existing", status="PENDING"
+    )
+    clients["CHI@TACC"].lease.get.side_effect = BlazarClientException(code=404)
+    clients["CHI@TACC"].lease.list.return_value = []
+    clients["CHI@TACC"].lease.create.side_effect = BlazarClientException(
+        "Not enough hosts available"
+    )
+    leases = _multi_site_lease(mocker, clients)
+
+    with pytest.raises(ResourceError):
+        leases.submit(wait_for_active=False, idempotent=True)
+
+    assert leases.leases[0].id == "existing"
+    clients["CHI@UC"].lease.create.assert_not_called()
+    clients["CHI@UC"].lease.delete.assert_not_called()
+    clients["CHI@TACC"].lease.create.assert_called_once()
+
+
+def test_multi_site_lease_waits_for_every_site(mocker):
+    mocker.patch("chi.util.time.sleep")
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    for client in clients.values():
+        client.lease.create.return_value = _lease_json(status="PENDING")
+    clients["CHI@UC"].lease.get.return_value = _lease_json(status="ACTIVE")
+    clients["CHI@TACC"].lease.get.side_effect = [
+        _lease_json(status="PENDING"),
+        _lease_json(status="ACTIVE"),
+    ]
+    leases = _multi_site_lease(mocker, clients)
+
+    leases.submit()
+
+    assert [lease._status for lease in leases.leases] == ["ACTIVE", "ACTIVE"]
+    assert clients["CHI@TACC"].lease.get.call_count == 2
+
+
+def test_multi_site_lease_deletes_leases_when_a_site_errors(mocker):
+    mocker.patch("chi.util.time.sleep")
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    for client in clients.values():
+        client.lease.create.return_value = _lease_json(status="PENDING")
+    clients["CHI@UC"].lease.get.return_value = _lease_json(status="PENDING")
+    clients["CHI@TACC"].lease.get.return_value = _lease_json(status="ERROR")
+    leases = _multi_site_lease(mocker, clients)
+
+    with pytest.raises(ResourceError, match="CHI@TACC is ERROR"):
+        leases.submit()
+
+    for client in clients.values():
+        client.lease.delete.assert_called_once_with("lease-id")
+
+
+def test_multi_site_lease_wait_stops_when_a_site_errors(mocker):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    clients["CHI@UC"].lease.get.return_value = _lease_json(status="PENDING")
+    clients["CHI@TACC"].lease.get.return_value = _lease_json(status="ERROR")
+    leases = _multi_site_lease(mocker, clients)
+    for lease in leases.leases:
+        lease.id = "lease-id"
+
+    leases.wait()
+
+    assert [lease._status for lease in leases.leases] == ["PENDING", "ERROR"]
+
+
+def test_multi_site_lease_wait_before_submit(mocker):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    leases = _multi_site_lease(mocker, clients)
+
+    with pytest.raises(ResourceError, match="submit"):
+        leases.wait()
+
+
+def test_multi_site_lease_shows_submitted_leases(mocker):
+    mocker.patch("chi.lease._is_ipynb", return_value=True)
+    display = mocker.patch("chi.lease.display")
+    mocker.patch("chi.lease.get_project_name", return_value="CHI-123")
+    mocker.patch("chi.lease.Lease._is_mine", return_value=True)
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    clients["CHI@UC"].lease.get.return_value = _lease_json(status="ACTIVE")
+    leases = _multi_site_lease(mocker, clients)
+    leases.leases[0].id = "lease-id"
+
+    leases.show(type="widget")
+
+    grid = display.call_args.args[0]
+    assert grid.data[["Site", "Status"]].values.tolist() == [["CHI@UC", "2-ACTIVE"]]
+
+
+def test_multi_site_lease_shows_each_lease_as_text(mocker, capsys):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    leases = _multi_site_lease(mocker, clients)
+
+    leases.show(type="text")
+
+    out = capsys.readouterr().out
+    assert out.index("CHI@UC") < out.index("CHI@TACC")
+    assert out.count("Name: myLease") == 2
+
+
+def test_get_multi_site_lease(mocker):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC", "CHI@NU")
+    mocker.patch("chi.context.list_sites", return_value=dict.fromkeys(clients))
+    for client in clients.values():
+        client.lease.list.return_value = [_lease_json(status="ACTIVE")]
+    clients["CHI@NU"].lease.list.return_value = [
+        _lease_json(name="other"),
+        _lease_json(status="TERMINATED"),
+    ]
+
+    leases = get_multi_site_lease("myLease")
+
+    assert [lease.site for lease in leases.leases] == ["CHI@UC", "CHI@TACC"]
+    assert leases.end_date == datetime(2021, 1, 2)
+
+
+def test_multi_site_lease_deletes_at_every_site(mocker):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    clients["CHI@UC"].lease.delete.side_effect = BlazarClientException("Conflict")
+    leases = MultiSiteLease("myLease", duration=timedelta(days=1))
+    for site in clients:
+        lease = Lease(lease_json=_lease_json())
+        lease.site = site
+        leases.leases.append(lease)
+
+    with pytest.raises(ResourceError, match="CHI@UC: Conflict"):
+        leases.delete()
+
+    clients["CHI@TACC"].lease.delete.assert_called_once_with("lease-id")
