@@ -1,4 +1,6 @@
 import os
+import sys
+from unittest.mock import Mock
 
 import pytest
 import requests_mock
@@ -163,3 +165,64 @@ def test_use_site_empty_list():
 
 def test_use_site_malformed():
     _test_use_site_error_case(json=[])
+
+
+@pytest.fixture()
+def device_auth(mocker, monkeypatch):
+    for var in [v for v in os.environ if v.startswith("OS_")]:
+        monkeypatch.delenv(var)
+    chi.reset()
+    plugin = Mock()
+    mocker.patch.dict(
+        sys.modules, {"ccauth": Mock(plugin=plugin), "ccauth.plugin": plugin}
+    )
+    chi.set("auth_url", "AUTH_URL")
+    return plugin.ChameleonDeviceAuth
+
+
+def _mock_two_sites(m):
+    m.get(
+        "https://api.chameleoncloud.org/sites.json",
+        json={
+            "items": [
+                {"name": "foo", "web": "http://foo", "site_class": "baremetal"},
+                {"name": "bar", "web": "http://bar", "site_class": "baremetal"},
+            ]
+        },
+    )
+
+
+def test_session_at_another_site():
+    chi.set("auth_type", "v3token")
+    chi.set("token", "TOKEN")
+    with requests_mock.Mocker() as m:
+        _mock_two_sites(m)
+        chi.use_site("foo")
+        bar = chi.session("bar")
+
+    assert bar.region_name == "bar"
+    assert bar.session.auth.auth_url == "http://bar:5000/v3"
+    assert chi.session("bar") is bar
+    assert chi.session("foo") is chi.session()
+    assert chi.session().region_name == "foo"
+    assert chi.session().session.auth.auth_url == "http://foo:5000/v3"
+    chi.set("project_name", "other")
+    assert chi.session("bar") is not bar
+
+
+def test_session_at_another_site_without_current_site():
+    chi.set("auth_type", "v3token")
+    chi.set("token", "TOKEN")
+    with requests_mock.Mocker() as m:
+        _mock_two_sites(m)
+        assert chi.session("bar").region_name == "bar"
+        with pytest.raises(CHIValueError):
+            chi.session("baz")
+
+
+def test_session_at_another_site_with_device_auth(device_auth):
+    chi.use_device_auth()
+    with requests_mock.Mocker() as m:
+        _mock_two_sites(m)
+        chi.session("bar")
+    assert device_auth.call_args.kwargs["auth_url"] == "http://bar:5000/v3"
