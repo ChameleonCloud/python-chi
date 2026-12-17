@@ -707,19 +707,23 @@ class Flavor:
         return f"<{self.__class__.__name__} '{self.name}' {self.description} (disk={self.disk}) (ram={self.ram}) (vcpus={self.vcpus})>"
 
 
-def list_flavors(reservable=None, gpu=None, reservation_id=None) -> List[Flavor]:
+def list_flavors(
+    reservable=None, gpu=None, reservation_id=None, site: Optional[str] = None
+) -> List[Flavor]:
     """Get a list of flavors
 
     Args:
         reservable (bool): If given, whether to filter by reservable flavors.
         gpu (bool): If given, whether to filter by GPU flavors.
         reservation_id (str, optional): The reservation ID to filter by. Defaults to None.
+        site (str, optional): The site to list flavors at. Defaults to the
+            current site.
 
     Returns:
         A list of all flavors.
     """
     if Version(context.version) >= Version("1.0"):
-        nova_client = nova()
+        nova_client = nova(session=context.session(site))
         flavors = nova_client.flavors.list(detailed=True)
         chi_flavors = []
         for f in flavors:
@@ -750,7 +754,7 @@ def list_flavors(reservable=None, gpu=None, reservation_id=None) -> List[Flavor]
                     )
                 )
         return chi_flavors
-    return nova().flavors.list()
+    return nova(session=context.session(site)).flavors.list()
 
 
 def get_flavor(ref) -> NovaFlavor:

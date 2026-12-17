@@ -170,6 +170,7 @@ class Lease:
         status (str): The status of the lease.
         user_id (str): The ID of the user associated with the lease.
         project_id (str): The ID of the project associated with the lease.
+        site (str): The site the lease is at, set when it is submitted.
         created_at (datetime): The creation date of the lease.
         device_reservations (list): List of device reservations associated with the lease.
         node_reservations (list): List of node reservations associated with the lease.
@@ -191,6 +192,7 @@ class Lease:
         self.status = None
         self.user_id = None
         self.project_id = None
+        self.site = context.get("region_name") if lease_json else None
         self.created_at = None
 
         self.device_reservations = []
@@ -350,7 +352,7 @@ class Lease:
 
         if self.project_id:
             try:
-                project_name = context.get_project_name(self.project_id)
+                project_name = context.get_project_name(self.project_id, site=self.site)
                 children.append(
                     HTML(
                         f"<b>Project Name:</b> {project_name}",
@@ -367,8 +369,7 @@ class Lease:
                     )
                 )
         if self.user_id:
-            user_id = connection().get_user_id()
-            if self.user_id == user_id:
+            if self._is_mine():
                 label = os.getenv("OS_USERNAME")
                 children.append(
                     HTML(f"<b>User Name:</b> {label}", style=style, layout=layout)
@@ -552,8 +553,9 @@ class Lease:
         Returns:
             None
         """
+        self.site = self.site or context.get("region_name")
         if idempotent:
-            existing_lease = _get_lease_from_blazar(self.name)
+            existing_lease = _get_lease_from_blazar(self.name, site=self.site)
             if existing_lease and existing_lease["status"] != "TERMINATED":
                 print("Found existing lease")
                 self._populate_from_json(existing_lease)
@@ -577,6 +579,7 @@ class Lease:
                 reservations=reservations,
                 start_date=self.start_date,
                 end_date=self.end_date,
+                site=self.site,
             )
             if response:
                 self._populate_from_json(response)
@@ -635,24 +638,27 @@ class Lease:
                 f"Lease did not reach '{status}' status within 120 seconds, check its start time."
             )
 
-    def refresh(self):
-        if self.id:
-            lease_data = blazar().lease.get(self.id)
-            self._populate_from_json(lease_data)
-        else:
+    def _blazar(self):
+        return blazar(session=context.session(self.site))
+
+    def _require_id(self):
+        if not self.id:
             raise ResourceError(
                 "Lease object does not yet have a valid id, please submit the object for creation first"
             )
 
+    def _is_mine(self) -> bool:
+        return self.user_id == context.session(self.site).get_user_id()
+
+    def refresh(self):
+        self._require_id()
+        self._populate_from_json(self._blazar().lease.get(self.id))
+
     def delete(self):
-        if self.id:
-            blazar().lease.delete(self.id)
-            self.id = None
-            self.status = "DELETED"
-        else:
-            raise ResourceError(
-                "Lease object does not yet have a valid id, please submit the object for creation first"
-            )
+        self._require_id()
+        self._blazar().lease.delete(self.id)
+        self.id = None
+        self.status = "DELETED"
 
     def show(self, type=["text", "widget"], wait_for_active=False):
         if wait_for_active:
@@ -774,7 +780,7 @@ class Lease:
         Returns:
             List[str] of fip addresses
         """
-        fips = list_floating_ips()
+        fips = list_floating_ips(site=self.site)
         return [
             fip["floating_ip_address"]
             for fip in fips
@@ -792,7 +798,9 @@ class Lease:
         """
         flavors = []
         for res in self.flavor_reservations:
-            flavors.extend(server.list_flavors(reservation_id=res.get("id")))
+            flavors.extend(
+                server.list_flavors(reservation_id=res.get("id"), site=self.site)
+            )
         return flavors
 
 
@@ -1350,8 +1358,8 @@ def show_leases() -> DataGrid:
     )
 
 
-def _get_lease_from_blazar(ref: str):
-    blazar_client = blazar()
+def _get_lease_from_blazar(ref: str, site: Optional[str] = None):
+    blazar_client = blazar(session=context.session(site))
 
     try:
         lease_dict = blazar_client.lease.get(ref)
@@ -1363,7 +1371,7 @@ def _get_lease_from_blazar(ref: str):
         code = getattr(err, "kwargs", {}).get("code", getattr(err, "code", None))
         if code == 404:
             try:
-                lease_id = get_lease_id(ref)
+                lease_id = get_lease_id(ref, site=site)
                 lease_dict = blazar_client.lease.get(lease_id)
                 return lease_dict
             except Exception:
@@ -1373,37 +1381,44 @@ def _get_lease_from_blazar(ref: str):
             raise
 
 
-def get_lease(ref: str) -> Union[Lease, None]:
+def get_lease(ref: str, site: Optional[str] = None) -> Union[Lease, None]:
     """
     Get a lease by its ID or name.
 
     Args:
         ref (str): The ID or name of the lease.
+        site (str, optional): The site the lease is at. Defaults to the
+            current site.
 
     Returns:
         A Lease object matching the ID or name, or None if not found.
     """
     if Version(context.version) >= Version("1.0"):
-        blazar_lease = _get_lease_from_blazar(ref)
+        blazar_lease = _get_lease_from_blazar(ref, site=site)
         if blazar_lease is None:
             raise CHIValueError(f"Lease not found maching {ref}")
-        return Lease(lease_json=blazar_lease)
+        lease = Lease(lease_json=blazar_lease)
+        lease.site = site or lease.site
+        return lease
+    blazar_client = blazar(session=context.session(site))
     try:
-        return blazar().lease.get(ref)
+        return blazar_client.lease.get(ref)
     except BlazarClientException as err:
         # Blazar's exception class is a bit odd and stores the actual code
         # in 'kwargs'. The 'code' attribute on the exception is just the default
         # code. Prefer to use .kwargs['code'] if present, fall back to .code
         code = getattr(err, "kwargs", {}).get("code", getattr(err, "code", None))
         if code == 404:
-            return blazar().lease.get(get_lease_id(ref))
+            return blazar_client.lease.get(get_lease_id(ref, site=site))
 
 
-def get_lease_id(lease_name) -> str:
+def get_lease_id(lease_name, site: Optional[str] = None) -> str:
     """Look up a lease's ID from its name.
 
     Args:
         name (str): The name of the lease.
+        site (str, optional): The site the lease is at. Defaults to the
+            current site.
 
     Returns:
         The ID of the found lease.
@@ -1412,7 +1427,8 @@ def get_lease_id(lease_name) -> str:
         ValueError: If the lease could not be found, or if multiple leases were
             found with the same name.
     """
-    matching = [lease for lease in blazar().lease.list() if lease["name"] == lease_name]
+    leases = blazar(session=context.session(site)).lease.list()
+    matching = [lease for lease in leases if lease["name"] == lease_name]
     if not matching:
         raise CHIValueError(f"No leases found for name {lease_name}")
     elif len(matching) > 1:
@@ -1420,7 +1436,9 @@ def get_lease_id(lease_name) -> str:
     return matching[0]["id"]
 
 
-def create_lease(lease_name, reservations=[], start_date=None, end_date=None):
+def create_lease(
+    lease_name, reservations=[], start_date=None, end_date=None, site=None
+):
     """
     .. deprecated:: 1.0
 
@@ -1432,6 +1450,8 @@ def create_lease(lease_name, reservations=[], start_date=None, end_date=None):
         start_date (datetime): The start date of the lease. (Defaults to now.)
         end_date (datetime): The end date of the lease. (Defaults to 1 day from
             the lease start date.)
+        site (str): The site to create the lease at. (Defaults to the current
+            site.)
 
     Returns:
         The created lease representation.
@@ -1447,7 +1467,7 @@ def create_lease(lease_name, reservations=[], start_date=None, end_date=None):
         raise CHIValueError("No reservations provided.")
 
     try:
-        return blazar().lease.create(
+        return blazar(session=context.session(site)).lease.create(
             name=lease_name,
             start=start_date,
             end=end_date,

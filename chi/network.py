@@ -1,5 +1,8 @@
+from typing import Optional
+
 from neutronclient.common.exceptions import NotFound
 
+from . import context
 from .clients import neutron
 from .exception import CHIValueError, ResourceError
 
@@ -682,13 +685,17 @@ def get_floating_ip(ip_address) -> dict:
     raise CHIValueError(f"Floating IP {ip_address} not found")
 
 
-def list_floating_ips() -> "list[dict]":
+def list_floating_ips(site: Optional[str] = None) -> "list[dict]":
     """List all floating ips associated with the current project.
+
+    Args:
+        site (str, optional): The site to list floating ips at. Defaults to
+            the current site.
 
     Returns:
         A list of all the found floating ips.
     """
-    return neutron().list_floatingips()["floatingips"]
+    return neutron(session=context.session(site)).list_floatingips()["floatingips"]
 
 
 def bind_floating_ip(ip_address, port_id=None, fixed_ip_address=None):

@@ -1,6 +1,8 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
+
+from chi.lease import Lease, get_lease
 
 
 @pytest.fixture()
@@ -42,6 +44,7 @@ def example_reserve_node():
 
 def test_example_reserve_node(mocker, now):
     mocker.patch("chi.lease.utcnow", return_value=now)
+    mocker.patch("chi.context.session")
     blazar = mocker.patch("chi.lease.blazar")()
 
     example_reserve_node()
@@ -150,6 +153,7 @@ def example_reserve_floating_ip():
 
 def test_example_reserve_floating_ip(mocker, now):
     mocker.patch("chi.lease.utcnow", return_value=now)
+    mocker.patch("chi.context.session")
     blazar = mocker.patch("chi.lease.blazar")()
     mocker.patch("chi.lease.get_network_id", return_value="public-net-id")
 
@@ -205,3 +209,80 @@ def example_reserve_multiple_resources():
 
     # Create the lease
     create_lease(lease_name, reservations, start_date=start_date, end_date=end_date)
+
+
+def _lease_json(*resource_types, **fields):
+    return {
+        "id": "lease-id",
+        "name": "myLease",
+        "created_at": "2021-01-01 00:00:00",
+        "start_date": "2021-01-01T00:00:00.000000",
+        "end_date": "2021-01-02T00:00:00.000000",
+        "reservations": [
+            {"id": f"res-{i}", "resource_type": t} for i, t in enumerate(resource_types)
+        ],
+        **fields,
+    }
+
+
+def _site_clients(mocker, *sites):
+    """A mock Blazar client for each site, used through that site's session"""
+    clients = {site: mocker.Mock() for site in sites}
+    mocker.patch("chi.context.session", side_effect=lambda site=None: site)
+    mocker.patch("chi.lease.blazar", side_effect=lambda session: clients[session])
+    return clients
+
+
+def test_lease_actions_go_to_its_site(mocker):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    uc = clients["CHI@UC"].lease
+    get = mocker.patch("chi.context.get", return_value="CHI@UC")
+    lease = Lease(lease_json=_lease_json())
+    get.return_value = "CHI@TACC"
+
+    lease.delete()
+
+    uc.delete.assert_called_once_with("lease-id")
+    assert not clients["CHI@TACC"].mock_calls
+
+
+def test_submit_goes_to_site_in_use(mocker):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    clients["CHI@TACC"].lease.create.return_value = _lease_json("physical:host")
+    get = mocker.patch("chi.context.get", return_value="CHI@UC")
+    lease = Lease("myLease", duration=timedelta(hours=1))
+    get.return_value = "CHI@TACC"
+    lease.add_node_reservation(amount=1, node_type="compute_skylake")
+
+    lease.submit(wait_for_active=False)
+
+    clients["CHI@TACC"].lease.create.assert_called_once()
+    clients["CHI@UC"].lease.create.assert_not_called()
+    assert lease.site == "CHI@TACC"
+
+
+def test_get_lease_at_site(mocker):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    clients["CHI@TACC"].lease.get.return_value = _lease_json(status="ACTIVE")
+    mocker.patch("chi.context.get", return_value="CHI@UC")
+
+    lease = get_lease("lease-id", site="CHI@TACC")
+
+    assert (lease.site, lease.id) == ("CHI@TACC", "lease-id")
+    clients["CHI@TACC"].lease.get.assert_called_once_with("lease-id")
+
+
+def test_reserved_floating_ips_come_from_lease_site(mocker):
+    mocker.patch("chi.context.get", return_value="CHI@UC")
+    lease = Lease(lease_json=_lease_json("virtual:floatingip"))
+    mocker.patch("chi.context.session", side_effect=lambda site=None: site)
+    neutron = mocker.patch("chi.network.neutron")
+    neutron.return_value.list_floatingips.return_value = {
+        "floatingips": [
+            {"floating_ip_address": "192.5.87.1", "tags": ["reservation:res-0"]},
+            {"floating_ip_address": "192.5.87.2", "tags": []},
+        ]
+    }
+
+    assert lease.get_reserved_floating_ips() == ["192.5.87.1"]
+    neutron.assert_called_once_with(session="CHI@UC")
