@@ -355,26 +355,21 @@ class Container:
         )
 
     def execute(self, command: str) -> Tuple[str, str]:
-        """Run a command and return its output and exit code as text.
+        """Run a command in the container.
 
-        Use this when the output fits in memory. The client decodes the
-        output as UTF-8, replacing invalid bytes. To keep stdout and stderr
-        as separate byte strings, use :meth:`run`.
-
-        Args:
-            command: Command line to run. Invoke a shell explicitly for pipes
-                or redirection, as in ``"sh -c 'ls | wc -l'"``.
+        Deprecated. Use :meth:`run` instead.
 
         Returns:
-            Two strings, ``(output, exit_code)``. The output contains stdout
-            followed by stderr. Test ``exit_code == "0"`` for success.
+            A pair of strings, ``(output, exit_code)``. ``output`` contains stdout
+            followed by stderr. ``exit_code`` is ``"0"`` on success.
 
         Raises:
             zunclient.exceptions.SessionError: The session ended without
                 an exit code.
         """
-        result = execute(self.id, command)
-        return result.get("output", ""), str(result.get("exit_code", ""))
+        result = self.run(command)
+        output = (result.stdout + result.stderr).decode(errors="replace")
+        return output, str(result.returncode)
 
     def upload(self, source: str, remote_dest: str) -> None:
         """Copy a local file or directory into the container.
