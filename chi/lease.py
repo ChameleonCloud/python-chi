@@ -555,16 +555,12 @@ class Lease:
             None
         """
         self.site = self.site or context.get("region_name")
-        if idempotent:
-            existing_lease = _get_lease_from_blazar(self.name, site=self.site)
-            if existing_lease and existing_lease["status"] != "TERMINATED":
-                print("Found existing lease")
-                self._populate_from_json(existing_lease)
-                if wait_for_active:
-                    self.wait(status="active", timeout=wait_timeout)
-                if show:
-                    self.show(type=show, wait_for_active=wait_for_active)
-                return
+        if idempotent and self._use_existing():
+            if wait_for_active:
+                self.wait(status="active", timeout=wait_timeout)
+            if show:
+                self.show(type=show, wait_for_active=wait_for_active)
+            return
 
         reservations = (
             self.device_reservations
@@ -603,6 +599,14 @@ class Lease:
         retry_create(
             3 if retry_on_error else 1, _lease_create_func, _lease_cleanup_func
         )
+
+    def _use_existing(self) -> bool:
+        existing_lease = _get_lease_from_blazar(self.name, site=self.site)
+        if existing_lease and existing_lease["status"] != "TERMINATED":
+            print("Found existing lease")
+            self._populate_from_json(existing_lease)
+            return True
+        return False
 
     def wait(self, status="active", show: str = "widget", timeout: int = 500):
         """

@@ -290,6 +290,20 @@ def test_get_lease_at_site(mocker):
     clients["CHI@TACC"].lease.get.assert_called_once_with("lease-id")
 
 
+def test_submit_idempotent_keeps_existing_lease(mocker):
+    clients = _site_clients(mocker, "CHI@UC")
+    clients["CHI@UC"].lease.get.return_value = _lease_json(
+        id="existing", status="PENDING"
+    )
+    mocker.patch("chi.context.get", return_value="CHI@UC")
+    lease = Lease("myLease", duration=timedelta(hours=1))
+
+    lease.submit(wait_for_active=False, idempotent=True)
+
+    assert lease.id == "existing"
+    clients["CHI@UC"].lease.create.assert_not_called()
+
+
 def test_reserved_floating_ips_come_from_lease_site(mocker):
     mocker.patch("chi.context.get", return_value="CHI@UC")
     lease = Lease(lease_json=_lease_json("virtual:floatingip"))
