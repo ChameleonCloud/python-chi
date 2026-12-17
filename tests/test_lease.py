@@ -1,9 +1,10 @@
+import json
 from datetime import datetime, timedelta
 
 import pytest
 from blazarclient.exception import BlazarClientException
 
-from chi.exception import ResourceError
+from chi.exception import CHIValueError, ResourceError
 from chi.lease import (
     Lease,
     MultiSiteLease,
@@ -12,6 +13,7 @@ from chi.lease import (
     get_multi_site_lease,
     leases_dataframe,
     list_leases,
+    load_lease,
 )
 
 
@@ -591,3 +593,75 @@ def test_multi_site_lease_deletes_at_every_site(mocker):
         leases.delete()
 
     clients["CHI@TACC"].lease.delete.assert_called_once_with("lease-id")
+
+
+def test_save_and_load_lease(mocker, tmp_path):
+    get = mocker.patch("chi.context.get", return_value="CHI@UC")
+    lease_json = _lease_json(status="ACTIVE")
+    nodes = {
+        "resource_type": "physical:host",
+        "min": 2,
+        "max": 2,
+        "resource_properties": '["==", "$node_type", "compute_skylake"]',
+        "hypervisor_properties": "",
+        "before_end": "default",
+        "on_start": "default",
+    }
+    lease_json["reservations"] = [
+        {**nodes, "id": "res-0", "status": "active", "missing_resources": False},
+        {
+            "id": "res-1",
+            "resource_type": "flavor:instance",
+            "flavor_id": "reserved-flavor",
+            "amount": 1,
+            "affinity": None,
+            "vcpus": 2,
+            "resource_properties": '{"id": "requested-flavor", "vcpus": 2}',
+        },
+    ]
+    path = tmp_path / "lease.json"
+
+    Lease(lease_json=lease_json).save(path)
+
+    flavor = {
+        "resource_type": "flavor:instance",
+        "flavor_id": "requested-flavor",
+        "amount": 1,
+        "affinity": None,
+    }
+    assert json.loads(path.read_text()) == {
+        "name": "myLease",
+        "duration": 86400,
+        "leases": [{"site": "CHI@UC", "reservations": [nodes, flavor]}],
+    }
+
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    clients["CHI@UC"].lease.create.return_value = _lease_json()
+    get.return_value = "CHI@TACC"
+    lease = load_lease(path, start_date=datetime(2021, 2, 1))
+    assert (lease.site, lease.id) == ("CHI@UC", None)
+    lease.submit(wait_for_active=False)
+
+    create = clients["CHI@UC"].lease.create.call_args.kwargs
+    assert (create["start"], create["end"]) == ("2021-02-01 00:00", "2021-02-02 00:00")
+    assert create["reservations"] == [nodes, flavor]
+
+
+def test_save_and_load_multi_site_lease(mocker, tmp_path):
+    mocker.patch("chi.lease.utcnow", return_value=datetime(2021, 1, 1))
+    leases = _multi_site_lease(mocker, ["CHI@UC", "CHI@TACC"])
+    path = tmp_path / "leases.json"
+
+    leases.save(path)
+    loaded = load_lease(path)
+
+    assert loaded.end_date == datetime(2021, 1, 2)
+    assert [(lease.site, lease.node_reservations) for lease in loaded.leases] == [
+        (lease.site, lease.node_reservations) for lease in leases.leases
+    ]
+
+
+def test_save_submitted_network_reservation(tmp_path):
+    lease = Lease(lease_json=_lease_json("network"))
+    with pytest.raises(CHIValueError, match="network reservation"):
+        lease.save(tmp_path / "lease.json")

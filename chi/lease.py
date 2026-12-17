@@ -249,8 +249,10 @@ class Lease:
         self.fip_reservations.clear()
         self.flavor_reservations.clear()
         self.network_reservations.clear()
+        self._add_reservations(lease_json.get("reservations", []))
 
-        for reservation in lease_json.get("reservations", []):
+    def _add_reservations(self, reservations: List[dict]):
+        for reservation in reservations:
             resource_type = reservation.get("resource_type")
             if resource_type == "device":
                 self.device_reservations.append(reservation)
@@ -262,8 +264,6 @@ class Lease:
                 self.flavor_reservations.append(reservation)
             elif resource_type == "network":
                 self.network_reservations.append(reservation)
-
-        # self.events = lease_json.get('events', [])
 
     def _ipython_display_(self):
         """
@@ -683,6 +683,20 @@ class Lease:
         change = {"prolong_for" if seconds >= 0 else "reduce_by": f"{abs(seconds)}s"}
         self._populate_from_json(self._blazar().lease.update(self.id, **change))
 
+    def save(self, path: str):
+        """
+        Saves the lease's name, duration, site and reservations as JSON, for
+        :func:`load_lease` to make the same lease again later.
+
+        Args:
+            path (str): The file to write.
+
+        Raises:
+            CHIValueError: If the lease has a network reservation and has been
+                submitted, since Blazar doesn't return its settings.
+        """
+        _save_lease_definition(path, [self])
+
     def show(self, type=["text", "widget"], wait_for_active=False):
         if wait_for_active:
             self.wait(status="active")
@@ -1051,6 +1065,20 @@ class MultiSiteLease:
         except Exception:
             _undo(extended, lambda lease: lease.extend(-duration), "shorten")
             raise
+
+    def save(self, path: str):
+        """
+        Saves the leases' name and duration, and each site's reservations, as
+        JSON, for :func:`load_lease` to make the same leases again later.
+
+        Args:
+            path (str): The file to write.
+
+        Raises:
+            CHIValueError: If a lease has a network reservation and has been
+                submitted, since Blazar doesn't return its settings.
+        """
+        _save_lease_definition(path, self.leases)
 
     def delete(self):
         """
@@ -1797,6 +1825,102 @@ def get_multi_site_lease(name: str) -> MultiSiteLease:
     )
     multi_site_lease.leases = leases
     return multi_site_lease
+
+
+_DEFINITION_FIELDS = {
+    "physical:host": [
+        "min",
+        "max",
+        "resource_properties",
+        "hypervisor_properties",
+        "before_end",
+        "on_start",
+    ],
+    "device": ["min", "max", "resource_properties", "before_end"],
+    "virtual:floatingip": ["network_id", "amount"],
+    "flavor:instance": ["flavor_id", "amount", "affinity"],
+    "network": [
+        "network_name",
+        "network_description",
+        "resource_properties",
+        "network_properties",
+    ],
+}
+
+
+def _reservation_definition(reservation: dict) -> dict:
+    resource_type = reservation["resource_type"]
+    if resource_type == "network" and "network_name" not in reservation:
+        raise CHIValueError(
+            "Blazar doesn't return a network reservation's settings, so a lease "
+            "with one can only be saved before it is submitted"
+        )
+    definition = {"resource_type": resource_type}
+    for field in _DEFINITION_FIELDS[resource_type]:
+        if field in reservation:
+            definition[field] = reservation[field]
+    # Once submitted, flavor_id is the flavor Blazar made for the reservation,
+    # and the requested flavor is in resource_properties.
+    if resource_type == "flavor:instance" and "resource_properties" in reservation:
+        definition["flavor_id"] = json.loads(reservation["resource_properties"])["id"]
+    return definition
+
+
+def _save_lease_definition(path: str, leases: List[Lease]):
+    start, end = leases[0].start_date, leases[0].end_date
+    if isinstance(end, str):
+        start = utcnow().strftime(BLAZAR_TIME_FORMAT) if start == "now" else start
+        start, end = (datetime.strptime(d, BLAZAR_TIME_FORMAT) for d in (start, end))
+    definition = {
+        "name": leases[0].name,
+        "duration": int((end - start).total_seconds()),
+        "leases": [
+            {
+                "site": lease.site or context.get("region_name"),
+                "reservations": [
+                    _reservation_definition(reservation)
+                    for reservation in lease.device_reservations
+                    + lease.node_reservations
+                    + lease.fip_reservations
+                    + lease.flavor_reservations
+                    + lease.network_reservations
+                ],
+            }
+            for lease in leases
+        ],
+    }
+    with open(path, "w") as f:
+        json.dump(definition, f, indent=2)
+
+
+def load_lease(
+    path: str, start_date: Optional[datetime] = None
+) -> Union[Lease, MultiSiteLease]:
+    """
+    Reads a lease saved with :meth:`Lease.save` or :meth:`MultiSiteLease.save`,
+    to submit it again. Each site's lease is made at the site it was saved
+    from.
+
+    Args:
+        path (str): The file to read.
+        start_date (datetime, optional): When the lease starts. Defaults to now.
+
+    Returns:
+        The lease, or a :class:`MultiSiteLease` if it was saved with leases at
+        several sites, not yet submitted.
+    """
+    with open(path) as f:
+        definition = json.load(f)
+    leases = MultiSiteLease(
+        definition["name"],
+        start_date=start_date,
+        duration=timedelta(seconds=definition["duration"]),
+    )
+    for site_definition in definition["leases"]:
+        lease = leases.add_lease()
+        lease.site = site_definition["site"]
+        lease._add_reservations(site_definition["reservations"])
+    return leases.leases[0] if len(leases.leases) == 1 else leases
 
 
 def create_lease(
