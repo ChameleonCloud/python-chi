@@ -1,3 +1,4 @@
+import functools
 import json
 import logging
 import numbers
@@ -16,7 +17,7 @@ from packaging.version import Version
 
 from chi import context, server, util
 
-from .clients import blazar, connection
+from .clients import blazar
 from .context import _is_ipynb, get_project_name
 from .exception import CHIValueError, ResourceError, ServiceError
 from .hardware import Device, Node
@@ -1208,22 +1209,85 @@ def lease_duration(days=1, hours=0, td=None):
 #########
 
 
-def list_leases() -> List[Lease]:
+def list_leases(all_sites: bool = False) -> List[Lease]:
     """
     Return a list of user leases.
+
+    Args:
+        all_sites (bool, optional): Whether to list leases at every site rather
+            than only the current site. Sites that can't be reached with the
+            current credentials are skipped with a message. Defaults to False.
 
     Returns:
         A list of Lease objects representing user leases.
     """
-    blazar_client = blazar()
-    lease_dicts = blazar_client.lease.list()
+    if not all_sites:
+        return [Lease(lease_json=lease_dict) for lease_dict in blazar().lease.list()]
 
     leases = []
-    for lease_dict in lease_dicts:
-        lease = Lease(lease_json=lease_dict)
-        leases.append(lease)
+    for site in context.list_sites():
+        try:
+            lease_dicts = blazar(session=context.session(site)).lease.list()
+        except Exception as e:
+            print(f"Skipped {site}, could not list its leases: {e}")
+            continue
+        for lease_dict in lease_dicts:
+            lease = Lease(lease_json=lease_dict)
+            lease.site = site
+            leases.append(lease)
 
     return leases
+
+
+def leases_dataframe(all_sites: bool = False) -> pandas.DataFrame:
+    """
+    Returns a table of the user's leases, for example to save as a file with
+    ``leases_dataframe(all_sites=True).to_csv("leases.csv")``.
+
+    Args:
+        all_sites (bool, optional): Whether to include leases at every site
+            rather than only the current site. Defaults to False.
+
+    Returns:
+        pandas.DataFrame: One row per lease, with its name, site, status, user,
+        project, start, end and creation dates in UTC, the number of each type
+        of reservation, its ID, and whether the current user owns it.
+    """
+    return _leases_dataframe(list_leases(all_sites=all_sites))
+
+
+def _leases_dataframe(leases: List[Lease]) -> pandas.DataFrame:
+    @functools.lru_cache(maxsize=None)
+    def project_name(site, project_id):
+        try:
+            return get_project_name(project_id, site=site)
+        except ResourceError:
+            return project_id[:8] if project_id else "Unknown"
+
+    rows = []
+    for lease in leases:
+        mine = lease._is_mine()
+        user = os.getenv("OS_USERNAME") if mine else lease.user_id or "Unknown"
+        rows.append(
+            {
+                "Name": lease.name,
+                "Site": lease.site,
+                "Status": lease._status,
+                "User": user,
+                "Project": project_name(lease.site, lease.project_id),
+                "Start": lease.start_date,
+                "End": lease.end_date,
+                "# Nodes": len(lease.node_reservations),
+                "# FIPs": len(lease.fip_reservations),
+                "# Devices": len(lease.device_reservations),
+                "# Flavors": len(lease.flavor_reservations),
+                "# Networks": len(lease.network_reservations),
+                "Created": lease.created_at,
+                "Lease ID": lease.id,
+                "Mine": mine,
+            }
+        )
+    return pandas.DataFrame(rows)
 
 
 def _status_color(cell):
@@ -1238,7 +1302,7 @@ def _status_color(cell):
     )
 
 
-def show_leases() -> DataGrid:
+def show_leases(all_sites: bool = False) -> DataGrid:
     """
     Displays a table of the user's leases in an interactive, sortable format.
 
@@ -1246,86 +1310,53 @@ def show_leases() -> DataGrid:
     duration, and reservation counts. The grid supports sorting, filtering, and
     scrolling for easy exploration of lease state.
 
+    Args:
+        all_sites (bool, optional): Whether to show leases at every site rather
+            than only the current site. Defaults to False.
+
     Returns:
         DataGrid: An ipydatagrid widget displaying the leases.
     """
+    display(_leases_grid(leases_dataframe(all_sites=all_sites)))
 
+
+def _leases_grid(df: pandas.DataFrame, height: str = "400px") -> DataGrid:
     def estimate_column_width(df, column, char_px=7, padding=0):
         if column not in df.columns:
             raise ValueError(f"Column '{column}' not found in DataFrame.")
         max_chars = df[column].astype(str).map(len).max()
         return max(max_chars * char_px + padding, 80)
 
-    leases = list_leases()
+    now = datetime.now()
+    end = df.columns.get_loc("End")
+    df.insert(
+        end + 1,
+        "Remaining",
+        [
+            f"{(e - now).days:02d}d {((e - now).seconds // 3600):02d}h"
+            if e > now
+            else "Expired"
+            for e in df["End"]
+        ],
+    )
+    df.insert(
+        end + 2,
+        "Total Hours",
+        ((df["End"] - df["Start"]).dt.total_seconds() / 3600).round(1),
+    )
+    for column in ["Start", "End", "Created"]:
+        df[column] = df[column].dt.strftime("%Y-%m-%d %H:%M")
 
-    rows = []
-    for lease in leases:
-        try:
-            project_name = get_project_name(lease.project_id)
-        except ResourceError:
-            project_name = lease.project_id[:8] if lease.project_id else "Unknown"
-
-        if lease.user_id == connection().current_user_id:
-            user_label = os.getenv("OS_USERNAME")
-        else:
-            user_label = lease.user_id if lease.user_id else "Unknown"
-
-        if lease.start_date and lease.end_date:
-            duration_hrs = round(
-                (lease.end_date - lease.start_date).total_seconds() / 3600, 1
-            )
-        else:
-            duration_hrs = "N/A"
-
-        # Inside your row-building loop:
-        if lease.end_date and lease.end_date > datetime.now():
-            remaining_td = lease.end_date - datetime.now()
-            remaining_str = (
-                f"{remaining_td.days:02d}d {(remaining_td.seconds // 3600):02d}h"
-            )
-        elif lease.end_date and lease.end_date <= datetime.now():
-            remaining_str = "Expired"
-        else:
-            remaining_str = "N/A"
-
-        # prepending status with numeric makes it possible to character sort
-        # since ipydatagrid does not allow custom sort functions
-        status_order = {
-            "PENDING": "1-PENDING",
-            "ACTIVE": "2-ACTIVE",
-            "TERMINATED": "3-TERMINATED",
-        }
-
-        rows.append(
-            {
-                "Name": lease.name,
-                "Status": status_order.get(lease.status, f"4-{lease.status}"),
-                "User": user_label,
-                "Project": project_name,
-                "Start": lease.start_date.strftime("%Y-%m-%d %H:%M")
-                if lease.start_date
-                else "",
-                "End": lease.end_date.strftime("%Y-%m-%d %H:%M")
-                if lease.end_date
-                else "",
-                "Remaining": remaining_str,
-                "Total Hours": duration_hrs,
-                "# Nodes": len(lease.node_reservations),
-                "# FIPs": len(lease.fip_reservations),
-                "Created": lease.created_at.strftime("%Y-%m-%d %H:%M")
-                if lease.created_at
-                else "",
-                "Lease ID": lease.id,
-                "_is_user_lease": 0
-                if lease.user_id == connection().current_user_id
-                else 1,
-            }
-        )
-
-    df = pandas.DataFrame(rows)
-    df = pandas.DataFrame(rows)
-    df = df.sort_values(by=["_is_user_lease", "Status", "Created"])
-    df = df.drop(columns=["_is_user_lease"])
+    # prepending status with numeric makes it possible to character sort
+    # since ipydatagrid does not allow custom sort functions
+    status_order = {
+        "PENDING": "1-PENDING",
+        "ACTIVE": "2-ACTIVE",
+        "TERMINATED": "3-TERMINATED",
+    }
+    df["Status"] = [status_order.get(s, f"4-{s}") for s in df["Status"]]
+    df = df.sort_values(by=["Mine", "Status", "Created"], ascending=[False, True, True])
+    df = df.drop(columns=["Mine"])
 
     renderers = {
         "Status": TextRenderer(
@@ -1334,27 +1365,29 @@ def show_leases() -> DataGrid:
         ),
     }
 
-    display(
-        DataGrid(
-            df,
-            layout={"height": "400px", "width": "100%"},
-            column_widths={
-                "key": 30,
-                "Name": int(estimate_column_width(df, "Name")),
-                "Status": 120,
-                "Remaining": 80,
-                "Total Hours": 50,
-                "# Nodes": 30,
-                "# FIPs": 30,
-                "Project": 100,
-                "User": 75,
-                "Start": 95,
-                "End": 95,
-                "Created": 95,
-                "Lease ID": 30,
-            },
-            renderers=renderers,
-        )
+    return DataGrid(
+        df,
+        layout={"height": height, "width": "100%"},
+        column_widths={
+            "key": 30,
+            "Name": int(estimate_column_width(df, "Name")),
+            "Site": 80,
+            "Status": 120,
+            "Remaining": 80,
+            "Total Hours": 50,
+            "# Nodes": 30,
+            "# FIPs": 30,
+            "# Devices": 30,
+            "# Flavors": 30,
+            "# Networks": 30,
+            "Project": 100,
+            "User": 75,
+            "Start": 95,
+            "End": 95,
+            "Created": 95,
+            "Lease ID": 30,
+        },
+        renderers=renderers,
     )
 
 

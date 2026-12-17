@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from chi.lease import Lease, get_lease
+from chi.lease import Lease, get_lease, leases_dataframe, list_leases
 
 
 @pytest.fixture()
@@ -233,6 +233,24 @@ def _site_clients(mocker, *sites):
     return clients
 
 
+def test_list_leases_at_every_site(mocker, capsys):
+    clients = _site_clients(mocker, "CHI@UC", "CHI@NU", "KVM")
+    mocker.patch("chi.context.list_sites", return_value=dict.fromkeys(clients))
+    for site, client in clients.items():
+        client.lease.list.return_value = [_lease_json(id=f"{site} lease")]
+    clients["CHI@NU"].lease.list.side_effect = Exception("Unauthorized")
+
+    leases = list_leases(all_sites=True)
+
+    assert [(lease.site, lease.id) for lease in leases] == [
+        ("CHI@UC", "CHI@UC lease"),
+        ("KVM", "KVM lease"),
+    ]
+    assert "Skipped CHI@NU, could not list its leases: Unauthorized" in (
+        capsys.readouterr().out
+    )
+
+
 def test_lease_actions_go_to_its_site(mocker):
     clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
     uc = clients["CHI@UC"].lease
@@ -286,3 +304,28 @@ def test_reserved_floating_ips_come_from_lease_site(mocker):
 
     assert lease.get_reserved_floating_ips() == ["192.5.87.1"]
     neutron.assert_called_once_with(session="CHI@UC")
+
+
+def test_leases_dataframe(mocker, monkeypatch):
+    monkeypatch.setenv("OS_USERNAME", "me@example.com")
+    mine = Lease(
+        lease_json=_lease_json(
+            "physical:host", "physical:host", "network", id="mine", status="ACTIVE"
+        )
+    )
+    theirs = Lease(lease_json=_lease_json("device", id="theirs", status="PENDING"))
+    mine.user_id, theirs.user_id = "me", "them"
+    mine.site, theirs.site = "CHI@UC", "CHI@Edge"
+    mocker.patch("chi.lease.list_leases", return_value=[mine, theirs])
+    mocker.patch("chi.context.session").return_value.get_user_id.return_value = "me"
+    mocker.patch("chi.lease.get_project_name", return_value="CHI-123")
+
+    df = leases_dataframe(all_sites=True)
+
+    columns = ["Site", "Status", "User", "Project", "End", "# Nodes", "# Devices"]
+    assert df[columns + ["# Networks", "Lease ID", "Mine"]].values.tolist() == [
+        ["CHI@UC", "ACTIVE", "me@example.com", "CHI-123", datetime(2021, 1, 2)]
+        + [2, 0, 1, "mine", True],
+        ["CHI@Edge", "PENDING", "them", "CHI-123", datetime(2021, 1, 2)]
+        + [0, 1, 0, "theirs", False],
+    ]
