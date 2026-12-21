@@ -1,11 +1,48 @@
-from datetime import datetime
+import json
+from datetime import datetime, timedelta
+from typing import List, Optional
 
 import pytest
+
+from chi.exception import CHIValueError
+from chi.lease import Lease
 
 
 @pytest.fixture()
 def now():
     return datetime(2021, 1, 1, 0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("amount", [None, 1])
+def test_add_device_reservation_rejects_empty_selection(amount: Optional[int]) -> None:
+    lease = Lease("empty-selection", duration=timedelta(hours=1))
+
+    with pytest.raises(CHIValueError):
+        lease.add_device_reservation(devices=[], amount=amount)
+
+    assert lease.device_reservations == []
+
+
+@pytest.mark.parametrize(
+    "selector, expected_properties",
+    [
+        ({"device_name": "pi-1"}, ["==", "$name", "pi-1"]),
+        (
+            {"machine_type": "raspberrypi4-64"},
+            ["==", "$machine_name", "raspberrypi4-64"],
+        ),
+    ],
+)
+def test_add_device_reservation_defaults_to_one_device(
+    selector: dict, expected_properties: List[str]
+) -> None:
+    lease = Lease("default-count", duration=timedelta(hours=1))
+
+    lease.add_device_reservation(**selector)
+
+    (reservation,) = lease.device_reservations
+    assert reservation["min"] == reservation["max"] == 1
+    assert json.loads(reservation["resource_properties"]) == expected_properties
 
 
 def example_reserve_node():
