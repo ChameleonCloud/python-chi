@@ -91,7 +91,7 @@ class Node:
                     return item["id"]
             return None
 
-        blazarclient = blazar()
+        blazarclient = blazar(session=session(self.site))
 
         # Get allocation for this specific host
         host_id = get_host_id(blazarclient.host.list(), self.uid)
@@ -248,7 +248,7 @@ def get_nodes(
 
         allocations = defaultdict(list)
         reserved_now = set()
-        blazarclient = blazar()
+        blazarclient = blazar(session=session(site))
         now = datetime.now(timezone.utc)
 
         endpoint = f"sites/{site.split('@')[1].lower()}/clusters/chameleon/nodes"
