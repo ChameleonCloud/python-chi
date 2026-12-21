@@ -403,19 +403,21 @@ class Lease:
         Add a IoT device reservation to the list of device reservations.
 
         Args:
-            amount (int, optional): The number of devices to reserve. Defaults to None.
+            amount (int, optional): The number of devices to reserve. Defaults to 1.
             machine_type (str, optional): The type of machine to reserve. Defaults to None.
             device_model (str, optional): The model of the device to reserve. Defaults to None.
             device_name (str, optional): The name of the device to reserve. Defaults to None.
             devices (List[Device]): A list of Device objects to reserve.
 
         Raises:
-            CHIValueError: If devices are specified, no other arguments should be included.
+            CHIValueError: If the device list is empty or used with other arguments.
         """
-        if devices:
+        if devices is not None:
+            if len(devices) == 0:
+                raise CHIValueError("The device list cannot be empty")
             if any([amount, machine_type, device_model, device_name]):
                 raise CHIValueError(
-                    "When specifying nodes, no other arguments should be included"
+                    "When specifying devices, no other arguments should be included"
                 )
             for device in devices:
                 add_device_reservation(
@@ -425,7 +427,7 @@ class Lease:
         else:
             add_device_reservation(
                 reservation_list=self.device_reservations,
-                count=amount,
+                count=1 if amount is None else amount,
                 machine_name=machine_type,
                 device_model=device_model,
                 device_name=device_name,
