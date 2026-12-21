@@ -237,9 +237,6 @@ class Lease:
         self.end_date = datetime.strptime(
             lease_json.get("end_date"), "%Y-%m-%dT%H:%M:%S.%f"
         )
-        self.created_at = datetime.strptime(
-            lease_json.get("created_at"), "%Y-%m-%d %H:%M:%S"
-        )
 
         self.device_reservations.clear()
         self.node_reservations.clear()

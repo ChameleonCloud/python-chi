@@ -242,3 +242,19 @@ def example_reserve_multiple_resources():
 
     # Create the lease
     create_lease(lease_name, reservations, start_date=start_date, end_date=end_date)
+
+
+@pytest.mark.parametrize(
+    "created_at", ["2026-01-01 00:00:00", "2026-01-01 00:00:00.123456"]
+)
+def test_lease_creation_time(created_at):
+    from chi.lease import Lease
+
+    lease = Lease(
+        lease_json={
+            "created_at": created_at,
+            "start_date": "2026-01-01T00:01:00.000000",
+            "end_date": "2026-01-01T01:00:00.000000",
+        }
+    )
+    assert lease.created_at.isoformat(sep=" ") == created_at
