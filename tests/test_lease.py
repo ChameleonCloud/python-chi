@@ -326,6 +326,66 @@ def test_submit_idempotent_keeps_existing_lease(mocker):
     clients["CHI@UC"].lease.create.assert_not_called()
 
 
+def _leases_named(client, *lease_jsons):
+    """Blazar leases that can only be found by ID, or by listing them"""
+    by_id = {lease["id"]: lease for lease in lease_jsons}
+
+    def get(ref):
+        if ref not in by_id:
+            raise BlazarClientException(code=404)
+        return by_id[ref]
+
+    client.lease.get.side_effect = get
+    client.lease.list.return_value = list(lease_jsons)
+
+
+def test_submit_idempotent_ignores_ended_lease_with_same_name(mocker):
+    clients = _site_clients(mocker, "CHI@UC")
+    _leases_named(
+        clients["CHI@UC"],
+        _lease_json(id="ended", status="TERMINATED"),
+        _lease_json(id="live", status="PENDING", created_at="2020-12-31 00:00:00"),
+    )
+    mocker.patch("chi.context.get", return_value="CHI@UC")
+    lease = Lease("myLease", duration=timedelta(hours=1))
+
+    lease.submit(wait_for_active=False, idempotent=True)
+
+    assert lease.id == "live"
+    clients["CHI@UC"].lease.create.assert_not_called()
+    clients["CHI@UC"].lease.list.assert_called_with(lease_name="myLease")
+
+
+def test_submit_idempotent_after_leases_with_same_name_ended(mocker):
+    clients = _site_clients(mocker, "CHI@UC")
+    _leases_named(
+        clients["CHI@UC"],
+        _lease_json(id="first", status="TERMINATED"),
+        _lease_json(id="second", status="TERMINATED", created_at="2021-01-02 00:00:00"),
+    )
+    clients["CHI@UC"].lease.create.return_value = _lease_json(id="new")
+    mocker.patch("chi.context.get", return_value="CHI@UC")
+
+    assert get_lease("myLease", site="CHI@UC").id == "second"
+    lease = Lease("myLease", duration=timedelta(hours=1))
+    lease.add_node_reservation(amount=1, node_type="compute_skylake")
+    lease.submit(wait_for_active=False, idempotent=True)
+
+    assert lease.id == "new"
+
+
+def test_get_lease_with_two_live_leases_of_same_name(mocker):
+    clients = _site_clients(mocker, "CHI@UC")
+    _leases_named(
+        clients["CHI@UC"],
+        _lease_json(id="a", status="ACTIVE"),
+        _lease_json(id="b", status="PENDING"),
+    )
+
+    with pytest.raises(ResourceError, match="Multiple leases found"):
+        get_lease("myLease", site="CHI@UC")
+
+
 def test_reserved_floating_ips_come_from_lease_site(mocker):
     mocker.patch("chi.context.get", return_value="CHI@UC")
     lease = Lease(lease_json=_lease_json("virtual:floatingip"))

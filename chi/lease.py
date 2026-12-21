@@ -1737,7 +1737,7 @@ def _get_lease_from_blazar(ref: str, site: Optional[str] = None):
                 lease_id = get_lease_id(ref, site=site)
                 lease_dict = blazar_client.lease.get(lease_id)
                 return lease_dict
-            except Exception:
+            except CHIValueError:
                 # If we still can't find the lease, return None
                 return None
         else:
@@ -1784,19 +1784,21 @@ def get_lease_id(lease_name, site: Optional[str] = None) -> str:
             current site.
 
     Returns:
-        The ID of the found lease.
+        The ID of the lease with this name that hasn't ended, or of the most
+        recent one if they all have.
 
     Raises:
-        ValueError: If the lease could not be found, or if multiple leases were
-            found with the same name.
+        ValueError: If the lease could not be found, or if multiple leases that
+            haven't ended were found with the same name.
     """
-    leases = blazar(session=context.session(site)).lease.list()
+    leases = blazar(session=context.session(site)).lease.list(lease_name=lease_name)
     matching = [lease for lease in leases if lease["name"] == lease_name]
     if not matching:
         raise CHIValueError(f"No leases found for name {lease_name}")
-    elif len(matching) > 1:
+    live = [lease for lease in matching if lease["status"] != "TERMINATED"]
+    if len(live) > 1:
         raise ResourceError(f"Multiple leases found for name {lease_name}")
-    return matching[0]["id"]
+    return max(live or matching, key=lambda lease: lease["created_at"])["id"]
 
 
 def get_multi_site_lease(name: str) -> MultiSiteLease:
