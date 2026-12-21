@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from blazarclient.exception import BlazarClientException
@@ -14,6 +14,7 @@ from chi.lease import (
     leases_dataframe,
     list_leases,
     load_lease,
+    show_leases,
 )
 
 
@@ -425,6 +426,47 @@ def test_leases_dataframe(mocker, monkeypatch):
         ["CHI@Edge", "PENDING", "them", "CHI-123", datetime(2021, 1, 2)]
         + [0, 1, 0, "theirs", False],
     ]
+
+
+def test_show_leases_without_leases(mocker, capsys):
+    mocker.patch("chi.lease.list_leases", return_value=[])
+    display = mocker.patch("chi.lease.display")
+
+    show_leases()
+
+    assert "No leases found" in capsys.readouterr().out
+    display.assert_not_called()
+
+
+def test_show_leases_remaining_time_in_utc(mocker):
+    now = datetime(2021, 1, 1, 12, tzinfo=timezone.utc)
+    mocker.patch("chi.lease.utcnow", return_value=now)
+    lease = Lease(lease_json=_lease_json(status="ACTIVE"))
+    mocker.patch("chi.lease.list_leases", return_value=[lease])
+    mocker.patch("chi.context.session")
+    mocker.patch("chi.lease.get_project_name", return_value="CHI-123")
+    display = mocker.patch("chi.lease.display")
+
+    show_leases()
+
+    assert display.call_args.args[0].data["Remaining"].tolist() == ["00d 12h"]
+
+
+def test_lease_display_refreshes_once_with_remaining_time_in_utc(mocker):
+    now = datetime(2021, 1, 1, 12, tzinfo=timezone.utc)
+    mocker.patch("chi.lease.utcnow", return_value=now)
+    display = mocker.patch("chi.lease.display")
+    clients = _site_clients(mocker, "CHI@UC")
+    clients["CHI@UC"].lease.get.return_value = _lease_json(status="ACTIVE")
+    lease = Lease(lease_json=_lease_json(status="PENDING"))
+    lease.site = "CHI@UC"
+
+    lease._ipython_display_()
+
+    clients["CHI@UC"].lease.get.assert_called_once_with("lease-id")
+    html = [child.value for child in display.call_args.args[0].children]
+    assert "<b>Status:</b> ACTIVE" in html
+    assert "<b>Remaining:</b> 00d 12h 00m" in html
 
 
 def test_extend_leases_ending_soon(mocker, capsys):

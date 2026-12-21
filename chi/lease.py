@@ -280,18 +280,19 @@ class Lease:
             "white_space": "nowrap",
         }
 
+        status = self.status
         status_style = style.copy()
         status_colors = {
             "ACTIVE": "#a2d9fe",
             "PENDING": "#ffe599",
             "TERMINATED": "#f69084",
         }
-        if self.status:
-            status_style["background"] = status_colors.get(self.status, "#d3d3d3")
+        if status:
+            status_style["background"] = status_colors.get(status, "#d3d3d3")
 
         children = [
             # HTML(f"<b>Lease ID:</b> {self.id}", style=style, layout=layout),
-            HTML(f"<b>Status:</b> {self.status}", style=status_style, layout=layout),
+            HTML(f"<b>Status:</b> {status}", style=status_style, layout=layout),
             HTML(f"<b>Name:</b> {self.name}", style=style, layout=layout),
         ]
 
@@ -313,8 +314,9 @@ class Lease:
             )
 
         remaining = None
-        if self.end_date and datetime.now() < self.end_date:
-            remaining = self.end_date - datetime.now()
+        now = utcnow().replace(tzinfo=None)
+        if self.end_date and now < self.end_date:
+            remaining = self.end_date - now
 
         if remaining:
             days = remaining.days
@@ -1650,7 +1652,11 @@ def show_leases(all_sites: bool = False) -> DataGrid:
     Returns:
         DataGrid: An ipydatagrid widget displaying the leases.
     """
-    display(_leases_grid(leases_dataframe(all_sites=all_sites)))
+    df = leases_dataframe(all_sites=all_sites)
+    if df.empty:
+        print("No leases found")
+        return
+    display(_leases_grid(df))
 
 
 def _leases_grid(df: pandas.DataFrame, height: str = "400px") -> DataGrid:
@@ -1660,7 +1666,7 @@ def _leases_grid(df: pandas.DataFrame, height: str = "400px") -> DataGrid:
         max_chars = df[column].astype(str).map(len).max()
         return max(max_chars * char_px + padding, 80)
 
-    now = datetime.now()
+    now = utcnow().replace(tzinfo=None)
     end = df.columns.get_loc("End")
     df.insert(
         end + 1,
