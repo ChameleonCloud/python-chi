@@ -915,7 +915,7 @@ class MultiSiteLease:
     ):
         """
         Creates the lease at every site. If a site can't create its lease, or
-        its lease doesn't start, deletes the leases created at the other sites.
+        its lease fails, deletes the leases created at the other sites.
 
         Args:
             wait_for_active (bool, optional): Whether to wait for every lease to
@@ -932,7 +932,8 @@ class MultiSiteLease:
 
         Raises:
             ResourceError: If a site's lease couldn't be created or failed.
-            ServiceError: If a lease didn't become active in time.
+            ServiceError: If a lease didn't become active in time. The leases
+                are kept, as they may start later.
         """
         submitted = []
         try:
@@ -941,19 +942,21 @@ class MultiSiteLease:
                     continue
                 lease.submit(wait_for_active=False, retry_on_error=retry_on_error)
                 submitted.append(lease)
-            if wait_for_active:
-                self.wait(timeout=wait_timeout)
-                inactive = [lease for lease in self.leases if lease._status != "ACTIVE"]
-                if inactive:
-                    raise ResourceError(
-                        "Not every lease became active: "
-                        + ", ".join(
-                            f"{lease.site} is {lease._status}" for lease in inactive
-                        )
-                    )
         except Exception:
             _undo(submitted, Lease.delete, "delete")
             raise
+        if wait_for_active:
+            self.wait(timeout=wait_timeout)
+            inactive = [lease for lease in self.leases if lease._status != "ACTIVE"]
+            if inactive:
+                error = ResourceError(
+                    "Not every lease became active: "
+                    + ", ".join(
+                        f"{lease.site} is {lease._status}" for lease in inactive
+                    )
+                )
+                _undo(submitted, Lease.delete, "delete")
+                raise error
         if show:
             self.show(type=show)
 

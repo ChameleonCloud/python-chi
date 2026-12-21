@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 import pytest
 from blazarclient.exception import BlazarClientException
 
-from chi.exception import CHIValueError, ResourceError
+from chi.exception import CHIValueError, ResourceError, ServiceError
 from chi.lease import (
     Lease,
     MultiSiteLease,
@@ -552,6 +552,20 @@ def test_multi_site_lease_deletes_leases_when_a_site_errors(mocker):
 
     for client in clients.values():
         client.lease.delete.assert_called_once_with("lease-id")
+
+
+def test_multi_site_lease_keeps_leases_when_wait_times_out(mocker):
+    mocker.patch("chi.util.TimerProgressBar.wait", return_value=False)
+    clients = _site_clients(mocker, "CHI@UC", "CHI@TACC")
+    for client in clients.values():
+        client.lease.create.return_value = _lease_json(status="PENDING")
+    leases = _multi_site_lease(mocker, clients)
+
+    with pytest.raises(ServiceError, match="within 300 seconds"):
+        leases.submit()
+
+    for client in clients.values():
+        client.lease.delete.assert_not_called()
 
 
 def test_multi_site_lease_wait_stops_when_a_site_errors(mocker):
