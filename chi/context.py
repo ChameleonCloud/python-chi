@@ -80,7 +80,7 @@ deprecated_extra_opts = {
 }
 
 _auth_plugin = None
-_session = None
+_sessions = {}
 _sites = {}
 _lease_id = None
 _device_auth = False
@@ -218,7 +218,6 @@ def set(key, value):
     Raises:
         cfg.NoSuchOptError: if the parameter is not supported.
     """
-    global _session
     # Special handling for auth_type setting as we have to also tell KSA to
     # start reading auth parameters from the plugin's auth section.
 
@@ -239,7 +238,7 @@ def set(key, value):
             raise cfg.NoSuchOptError(key)
     # Invalidate session if setting affects session
     if key not in [o.dest for o in extra_opts]:
-        _session = None
+        _sessions.clear()
 
 
 def get(key):
@@ -376,7 +375,7 @@ def use_site(site_name: str) -> None:
     Args:
         site_name (str): The name of the site, e.g., "CHI@UC".
     """
-    global _sites, _session
+    global _sites
     if not _sites:
         try:
             _sites = list_sites()
@@ -402,7 +401,7 @@ def use_site(site_name: str) -> None:
             )
         )
 
-    _session = None
+    _sessions.clear()
 
     set("project_domain_name", DEFAULT_PROJECT_DOMAIN_NAME)
     set("auth_url", f"{site['web']}:5000/v3")
@@ -426,10 +425,10 @@ def use_device_auth(enable: bool = True) -> None:
     Args:
         enable (bool): True to enable device auth, False to disable.
     """
-    global _device_auth, _session
+    global _device_auth
     _device_auth = bool(enable)
 
-    _session = None
+    _sessions.clear()
     if _device_auth:
         print("Device authorization enabled.")
     else:
@@ -510,12 +509,15 @@ def get_lease_id():
     return _lease_id
 
 
-def get_project_name(project_id: Optional[str] = None) -> str:
+def get_project_name(
+    project_id: Optional[str] = None, site: Optional[str] = None
+) -> str:
     """
     Returns the name of a project by ID, or the current project name if no ID is given.
 
     Args:
         project_id (str, optional): The ID of the project. If None, uses the current session project.
+        site (str, optional): The site the project ID is from. If None, uses the current site.
 
     Returns:
         str: The name of the project.
@@ -523,7 +525,7 @@ def get_project_name(project_id: Optional[str] = None) -> str:
     Raises:
         ResourceError: If the project cannot be found or the request fails.
     """
-    keystone_session = session()
+    keystone_session = session(site)
     keystone_client = KeystoneClient(
         session=keystone_session,
         interface=getattr(keystone_session, "interface", None),
@@ -676,49 +678,58 @@ def set_log_level(level: str = "ERROR") -> None:
         )
 
 
-def session():
+def session(site: Optional[str] = None):
     """Get a Keystone Session object suitable for authenticating a client.
+
+    Args:
+        site (str, optional): The site to authenticate to, e.g., "CHI@UC",
+            without changing the site in use. Defaults to the site in use.
 
     Returns:
         keystoneauth1.session.Session: the authentication session object.
     """
-    global _session, _device_auth
-    if not _session:
-        if _device_auth:
+    current_site = get("region_name")
+    site = site or current_site
+    if site not in _sessions:
+        if site == current_site:
             auth_url = get("auth_url")
-            try:
-                from ccauth.plugin import ChameleonDeviceAuth
-            except ImportError as e:
-                raise CHIValueError(
-                    "Device auth requested but package 'ccauth' is not installed."
-                    " Install 'ccauth' to use device authorization."
-                ) from e
-
-            plugin = ChameleonDeviceAuth(
-                auth_url=auth_url,
-                identity_provider=DEFAULT_IDENTITY_PROVIDER,
-                protocol=DEFAULT_PROTOCOL,
-                client_id=DEFAULT_CLIENT_ID,
-                discovery_endpoint=DEFAULT_DISCOVERY_ENDPOINT,
-                scope=DEFAULT_SCOPE,
-                project_name=get("project_name"),
-                project_domain_name=get("project_domain_name"),
-            )
-            sess = SessionLoader().load_from_conf_options(
-                cfg.CONF, CONF_GROUP, auth=plugin
-            )
-            _session = loading.load_adapter_from_conf_options(
-                cfg.CONF, CONF_GROUP, session=sess
-            )
         else:
-            auth = loading.load_auth_from_conf_options(cfg.CONF, CONF_GROUP)
-            sess = SessionLoader().load_from_conf_options(
-                cfg.CONF, CONF_GROUP, auth=auth
-            )
-            _session = loading.load_adapter_from_conf_options(
-                cfg.CONF, CONF_GROUP, session=sess
-            )
-    return _session
+            site_info = list_sites().get(site)
+            if not site_info:
+                raise CHIValueError(f'No site named "{site}" exists!')
+            auth_url = f"{site_info['web']}:5000/v3"
+        _sessions[site] = _new_session(auth_url, site)
+    return _sessions[site]
+
+
+def _new_session(auth_url, region_name):
+    if _device_auth:
+        try:
+            from ccauth.plugin import ChameleonDeviceAuth
+        except ImportError as e:
+            raise CHIValueError(
+                "Device auth requested but package 'ccauth' is not installed."
+                " Install 'ccauth' to use device authorization."
+            ) from e
+
+        auth = ChameleonDeviceAuth(
+            auth_url=auth_url,
+            identity_provider=DEFAULT_IDENTITY_PROVIDER,
+            protocol=DEFAULT_PROTOCOL,
+            client_id=DEFAULT_CLIENT_ID,
+            discovery_endpoint=DEFAULT_DISCOVERY_ENDPOINT,
+            scope=DEFAULT_SCOPE,
+            project_name=get("project_name"),
+            project_domain_name=get("project_domain_name"),
+        )
+    else:
+        auth = loading.load_auth_from_conf_options(
+            cfg.CONF, CONF_GROUP, auth_url=auth_url
+        )
+    sess = SessionLoader().load_from_conf_options(cfg.CONF, CONF_GROUP, auth=auth)
+    return loading.load_adapter_from_conf_options(
+        cfg.CONF, CONF_GROUP, session=sess, region_name=region_name
+    )
 
 
 def reset():
@@ -730,10 +741,9 @@ def reset():
     All context parameters will revert to the default values inferred from
     environment variables.
     """
-    global _session
     global _sites
     global _device_auth
-    _session = None
+    _sessions.clear()
     _sites = {}
     _device_auth = False
     cfg.CONF.reset()
