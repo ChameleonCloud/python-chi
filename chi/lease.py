@@ -395,9 +395,10 @@ class Lease:
         device_model: str = None,
         device_name: str = None,
         devices: List[Device] = None,
+        device_profiles: Optional[List[str]] = None,
     ):
         """
-        Add a IoT device reservation to the list of device reservations.
+        Add a device reservation to this lease.
 
         Args:
             amount (int, optional): The number of devices to reserve. Defaults to 1.
@@ -405,14 +406,19 @@ class Lease:
             device_model (str, optional): The model of the device to reserve. Defaults to None.
             device_name (str, optional): The name of the device to reserve. Defaults to None.
             devices (List[Device]): A list of Device objects to reserve.
+            device_profiles (List[str], optional): Each reserved device must support
+                every listed profile. Leave this empty when passing explicit ``devices``.
 
         Raises:
-            CHIValueError: If the device list is empty or used with other arguments.
+            CHIValueError: If the device list is empty or used with other arguments, or if
+                device_profiles is a string.
         """
         if devices is not None:
             if len(devices) == 0:
                 raise CHIValueError("The device list cannot be empty")
-            if any([amount, machine_type, device_model, device_name]):
+            if device_profiles not in (None, []) or any(
+                [amount, machine_type, device_model, device_name]
+            ):
                 raise CHIValueError(
                     "When specifying devices, no other arguments should be included"
                 )
@@ -428,6 +434,7 @@ class Lease:
                 machine_name=machine_type,
                 device_model=device_model,
                 device_name=device_name,
+                device_profiles=device_profiles,
             )
 
     def add_node_reservation(
@@ -1120,7 +1127,12 @@ def add_fip_reservation(reservation_list, count=1):
 
 
 def add_device_reservation(
-    reservation_list, count=1, machine_name=None, device_model=None, device_name=None
+    reservation_list,
+    count=1,
+    machine_name=None,
+    device_model=None,
+    device_name=None,
+    device_profiles=None,
 ):
     """
     .. deprecated:: 1.0
@@ -1136,15 +1148,18 @@ def add_device_reservation(
             "raspberrypi4-64".
         device_model (str): The model of device to reserve. This should match
             a "model" property of the devices registered in Blazar.
-        device_name (str): The name of a specific device to reserve. If this
-            is provided in conjunction with ``count`` or other constraints,
-            an error will be raised, as there is only 1 possible device that
-            can match this criteria, because devices have unique names.
+        device_name (str): The name of a specific device to reserve. Device
+            names are unique, so ``count`` cannot be greater than 1.
+        device_profiles (List[str], optional): Profiles required together on each device.
 
     Raises:
-        ValueError: If ``device_name`` is provided, but ``count`` is greater
-            than 1, or some other constraint is present.
+        ResourceError: If ``device_name`` is provided, but ``count`` is greater
+            than 1.
+        CHIValueError: If ``device_profiles`` is a string.
     """
+    if isinstance(device_profiles, str):
+        raise CHIValueError("Pass device_profiles as a list")
+
     reservation = {
         "resource_type": "device",
         "min": count,
@@ -1161,6 +1176,9 @@ def add_device_reservation(
         resource_properties.append(["==", "$machine_name", machine_name])
     if device_model:
         resource_properties.append(["==", "$model", device_model])
+    for profile in device_profiles or []:
+        # Each profile is a Blazar property, stored as the string "True".
+        resource_properties.append(["==", f"${profile}", "True"])
 
     if len(resource_properties) == 1:
         resource_properties = resource_properties[0]

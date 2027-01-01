@@ -498,6 +498,7 @@ def get_devices(
     device_type: Optional[str] = None,
     filter_reserved: bool = False,
     filter_unauthorized: bool = True,
+    device_profiles: Optional[List[str]] = None,
 ) -> List[Device]:
     """
     Retrieve a list of devices based on the specified criteria.
@@ -506,10 +507,18 @@ def get_devices(
         device_type (str, optional): The device type to filter by
         filter_reserved (bool, optional): Flag to indicate whether to filter out reserved devices. Defaults to False.
         filter_unauthorized (bool, optional): Filter devices that the current project is not authorized to use
+        device_profiles (List[str], optional): Return devices that list every requested
+            profile in ``supported_device_profiles``.
+
+    Raises:
+        CHIValueError: If device_profiles is a string.
 
     Returns:
         List[Device]: A list of Device objects that match the specified criteria.
     """
+    if isinstance(device_profiles, str):
+        raise exception.CHIValueError("Pass device_profiles as a list")
+
     # Query hardware API
     res = requests.get(EDGE_RESOURCE_API_URL)
     try:
@@ -563,6 +572,14 @@ def get_devices(
         for device in authorized_devices:
             if device.device_type == device_type:
                 matching_type_devices.append(device)
+
+    if device_profiles:
+        profiles = set(device_profiles)
+        matching_type_devices = [
+            device
+            for device in matching_type_devices
+            if profiles.issubset(device.supported_device_profiles)
+        ]
 
     # Filter based on reserved status
     unreserved_devices = [] if filter_reserved else matching_type_devices
