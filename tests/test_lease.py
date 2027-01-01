@@ -27,6 +27,20 @@ def test_add_device_reservation_rejects_empty_selection(amount: Optional[int]) -
     "selector, expected_properties",
     [
         ({"device_name": "pi-1"}, ["==", "$name", "pi-1"]),
+        ({"device_profiles": ["pi_camera"]}, ["==", "$pi_camera", "True"]),
+        (
+            {"device_profiles": [], "machine_type": "pi4"},
+            ["==", "$machine_name", "pi4"],
+        ),
+        (
+            {"machine_type": "pi4", "device_profiles": ["pi_camera", "pi_sensehat"]},
+            [
+                "and",
+                ["==", "$machine_name", "pi4"],
+                ["==", "$pi_camera", "True"],
+                ["==", "$pi_sensehat", "True"],
+            ],
+        ),
         (
             {"machine_type": "raspberrypi4-64"},
             ["==", "$machine_name", "raspberrypi4-64"],
@@ -43,6 +57,19 @@ def test_add_device_reservation_defaults_to_one_device(
     (reservation,) = lease.device_reservations
     assert reservation["min"] == reservation["max"] == 1
     assert json.loads(reservation["resource_properties"]) == expected_properties
+
+
+def test_device_profile_validation(mocker):
+    lease = Lease("camera", duration=timedelta(hours=1))
+    board = mocker.Mock(device_name="pi-1")
+    with pytest.raises(CHIValueError):
+        lease.add_device_reservation(device_profiles="pi_camera")
+    with pytest.raises(CHIValueError):
+        lease.add_device_reservation(devices=[board], device_profiles=["pi_camera"])
+
+    lease.add_device_reservation(devices=[board], device_profiles=[])
+    (reservation,) = lease.device_reservations
+    assert json.loads(reservation["resource_properties"]) == ["==", "$name", "pi-1"]
 
 
 def example_reserve_node():
